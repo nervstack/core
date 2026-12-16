@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -100,7 +101,11 @@ class TerraformPatchEngine:
         indexed: list[IndexedTerraformBlock] = []
         for tf_file in sorted(self.tf_dir.rglob("*.tf")):
             source = tf_file.read_text(encoding="utf-8")
-            parsed = hcl2.loads(source)
+            try:
+                parsed = hcl2.loads(source)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Skipping invalid HCL file: %s", exc)
+                continue
             ast_lookup = self._build_ast_lookup(parsed)
             spans = self._extract_block_spans(source)
 
