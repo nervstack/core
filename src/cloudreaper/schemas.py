@@ -63,6 +63,8 @@ class ActionType(StrEnum):
     SCHEDULE_STOP = "schedule_stop"
     RELEASE = "release"
     ABORT_MULTIPART = "abort_multipart"
+    UPGRADE_GP3 = "upgrade_gp3"
+    ADD_VPC_ENDPOINT = "add_vpc_endpoint"
     NO_ACTION = "no_action"
 
 
@@ -193,6 +195,7 @@ class ScanReport(StrictSchema):
     findings: list[ResourceFinding] = Field(default_factory=list)
     verdicts: list[MLVerdict] = Field(default_factory=list)
     patches: list[TerraformPatch] = Field(default_factory=list)
+    warnings: list[dict[str, str]] = Field(default_factory=list)
 
     @computed_field
     @property

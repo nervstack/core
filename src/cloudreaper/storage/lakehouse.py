@@ -516,6 +516,43 @@ class FinOpsLakehouse:
             results.append(item)
         return results
 
+    def get_cached_metrics(
+        self, cache_key: str, ttl_minutes: int
+    ) -> dict[str, MetricSeries] | None:
+        """Return cached CloudWatch MetricSeries if entry is within TTL."""
+        if ttl_minutes <= 0:
+            return None
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS metric_cache ("
+            "cache_key VARCHAR PRIMARY KEY, "
+            "cached_at TIMESTAMPTZ NOT NULL, "
+            "payload_json VARCHAR NOT NULL)"
+        )
+        row = self._conn.execute(
+            "SELECT payload_json FROM metric_cache WHERE cache_key = ? "
+            "AND cached_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 minute')",
+            [cache_key, ttl_minutes],
+        ).fetchone()
+        return (
+            {k: MetricSeries.model_validate(v) for k, v in json.loads(str(row[0])).items()}
+            if row
+            else None
+        )
+
+    def put_cached_metrics(self, cache_key: str, series_map: Mapping[str, MetricSeries]) -> None:
+        """Persist serialized CloudWatch MetricSeries into DuckDB TTL cache."""
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS metric_cache ("
+            "cache_key VARCHAR PRIMARY KEY, "
+            "cached_at TIMESTAMPTZ NOT NULL, "
+            "payload_json VARCHAR NOT NULL)"
+        )
+        encoded = json.dumps({k: v.model_dump(mode="json") for k, v in series_map.items()})
+        self._conn.execute(
+            "INSERT OR REPLACE INTO metric_cache VALUES (?, CURRENT_TIMESTAMP, ?)",
+            [cache_key, encoded],
+        )
+
     def generate_athena_ddl(
         self,
         s3_bucket: str | None = None,

@@ -40,19 +40,18 @@ class EC2EBSScanner(BaseScanner):
         )
         unattached_vol_ids = {vol.resource_id for vol in unattached_volumes}
 
-        instances, snapshots, eips = await asyncio.gather(
+        instances, gp2_volumes, snapshots, eips = await asyncio.gather(
             self.runner.run_blocking(self._fetch_running_instances, client, region),
+            self.runner.run_blocking(self._fetch_gp2_volumes, client, region),
             self.runner.run_blocking(
                 self._fetch_stale_snapshots, client, region, unattached_vol_ids
             ),
             self.runner.run_blocking(self._fetch_unassociated_eips, client, region),
         )
 
-        return [*instances, *unattached_volumes, *snapshots, *eips]
+        return [*instances, *unattached_volumes, *gp2_volumes, *snapshots, *eips]
 
-    def _fetch_running_instances(
-        self, client: BaseClient, region: str
-    ) -> list[ResourceFinding]:
+    def _fetch_running_instances(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
         reservations = paginate_sync(
             client,
@@ -85,9 +84,7 @@ class EC2EBSScanner(BaseScanner):
                         estimated_monthly_savings_usd=0.0,
                         tags=tags,
                         metadata={
-                            "availability_zone": inst.get("Placement", {}).get(
-                                "AvailabilityZone"
-                            ),
+                            "availability_zone": inst.get("Placement", {}).get("AvailabilityZone"),
                             "vpc_id": inst.get("VpcId"),
                             "launch_time": launch_time.isoformat() if launch_time else None,
                         },
@@ -95,9 +92,7 @@ class EC2EBSScanner(BaseScanner):
                 )
         return findings
 
-    def _fetch_unattached_volumes(
-        self, client: BaseClient, region: str
-    ) -> list[ResourceFinding]:
+    def _fetch_unattached_volumes(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
         volumes = paginate_sync(
             client,
@@ -131,6 +126,61 @@ class EC2EBSScanner(BaseScanner):
                     metadata={
                         "size_gb": size_gb,
                         "volume_type": vol_type,
+                        "availability_zone": vol.get("AvailabilityZone"),
+                    },
+                )
+            )
+        return findings
+
+    def _fetch_gp2_volumes(self, client: BaseClient, region: str) -> list[ResourceFinding]:
+        """Detect attached gp2 EBS volumes paying AWS's 20% legacy storage markup."""
+        findings: list[ResourceFinding] = []
+        volumes = paginate_sync(
+            client,
+            "describe_volumes",
+            "Volumes",
+            Filters=[
+                {"Name": "status", "Values": ["in-use"]},
+                {"Name": "volume-type", "Values": ["gp2"]},
+            ],
+        )
+        for vol in volumes:
+            attachments = vol.get("Attachments", [])
+            if any(att.get("Device") in {"/dev/sda1", "/dev/xvda"} for att in attachments):
+                continue
+            vol_id: str = vol["VolumeId"]
+            size_gb: int = int(vol.get("Size", 0))
+            if size_gb <= 0:
+                continue
+            tags = extract_tags(vol.get("Tags"))
+            gp2_cost = self.pricing.estimate_monthly_cost(
+                ResourceType.EBS_VOLUME,
+                region=region,
+                size_gb=size_gb,
+                volume_type="gp2",
+            )
+            gp3_cost = self.pricing.estimate_monthly_cost(
+                ResourceType.EBS_VOLUME,
+                region=region,
+                size_gb=size_gb,
+                volume_type="gp3",
+            )
+            savings = max(0.0, round(gp2_cost - gp3_cost, 2))
+            findings.append(
+                ResourceFinding(
+                    resource_id=vol_id,
+                    resource_type=ResourceType.EBS_VOLUME,
+                    region=region,
+                    name=tags.get("Name"),
+                    instance_type_or_tier=f"gp2:{size_gb}GB",
+                    state="in-use",
+                    monthly_cost_usd=gp2_cost,
+                    estimated_monthly_savings_usd=savings,
+                    tags=tags,
+                    metadata={
+                        "size_gb": size_gb,
+                        "volume_type": "gp2",
+                        "target_volume_type": "gp3",
                         "availability_zone": vol.get("AvailabilityZone"),
                     },
                 )
@@ -192,9 +242,7 @@ class EC2EBSScanner(BaseScanner):
             )
         return findings
 
-    def _fetch_unassociated_eips(
-        self, client: BaseClient, region: str
-    ) -> list[ResourceFinding]:
+    def _fetch_unassociated_eips(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
         addresses = paginate_sync(client, "describe_addresses", "Addresses")
 

@@ -23,7 +23,9 @@ class Settings(BaseSettings):
     # --- Execution & AWS Concurrency ---
     demo_mode: bool = False
     aws_regions: list[str] = Field(default_factory=lambda: ["us-east-1", "us-west-2"])
-    max_concurrency: int = Field(default=10, ge=1, le=50)
+    max_concurrency: int = Field(default=16, ge=1, le=64)
+    max_worker_threads: int = Field(default=16, ge=1, le=64)
+    metric_cache_ttl_minutes: int = Field(default=30, ge=0, le=1440)
     lookback_days: int = Field(default=30, ge=7, le=90)
 
     # --- Storage & Lakehouse Paths ---

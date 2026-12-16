@@ -66,8 +66,10 @@ class NetworkS3Scanner(BaseScanner):
             Filter=[{"Name": "state", "Values": ["available"]}],
         )
 
+        s3_endpoint_vpcs = self._get_vpcs_with_s3_gateway_endpoint(client, region)
         for gw in gateways:
             gw_id: str = gw["NatGatewayId"]
+            vpc_id: str | None = gw.get("VpcId")
             tags = extract_tags(gw.get("Tags"))
             monthly_cost = self.pricing.estimate_monthly_cost(
                 ResourceType.NAT_GATEWAY,
@@ -82,16 +84,39 @@ class NetworkS3Scanner(BaseScanner):
                     instance_type_or_tier=gw.get("ConnectivityType", "public"),
                     state=gw.get("State", "available"),
                     monthly_cost_usd=monthly_cost,
-                    # Savings stay 0.0 until CloudWatch BytesOutToDestination confirms 0 traffic
+                    # Savings stay 0.0 until CloudWatch BytesOutToDestination confirms traffic/idle
                     estimated_monthly_savings_usd=0.0,
                     tags=tags,
                     metadata={
-                        "vpc_id": gw.get("VpcId"),
+                        "vpc_id": vpc_id,
                         "subnet_id": gw.get("SubnetId"),
+                        "has_s3_gateway_endpoint": bool(vpc_id and vpc_id in s3_endpoint_vpcs),
                     },
                 )
             )
         return findings
+
+    def _get_vpcs_with_s3_gateway_endpoint(self, client: BaseClient, region: str) -> set[str]:
+        """Return VPC IDs that already have a free S3 VPC Gateway Endpoint."""
+        s3_service = f"com.amazonaws.{region}.s3"
+        vpcs: set[str] = set()
+        try:
+            endpoints = paginate_sync(
+                client,
+                "describe_vpc_endpoints",
+                "VpcEndpoints",
+            )
+            for ep in endpoints:
+                if (
+                    ep.get("ServiceName") == s3_service
+                    and ep.get("VpcEndpointType", "Gateway") == "Gateway"
+                    and ep.get("State", "available") == "available"
+                    and ep.get("VpcId")
+                ):
+                    vpcs.add(str(ep["VpcId"]))
+        except (BotoCoreError, ClientError) as exc:
+            logger.debug("VPC endpoint lookup skipped in %s: %s", region, exc)
+        return vpcs
 
     def _fetch_load_balancers(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
@@ -188,9 +213,7 @@ class NetworkS3Scanner(BaseScanner):
             if self._has_abort_multipart_lifecycle(s3_client, bucket_name):
                 continue
 
-            stale_count, stale_bytes = self._measure_stale_uploads(
-                s3_client, bucket_name, cutoff
-            )
+            stale_count, stale_bytes = self._measure_stale_uploads(s3_client, bucket_name, cutoff)
             if stale_count == 0:
                 continue
 

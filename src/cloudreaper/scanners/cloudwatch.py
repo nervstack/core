@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
@@ -90,12 +91,11 @@ class CloudWatchMetricsFetcher:
         findings: Sequence[ResourceFinding],
         lookback_days: int | None = None,
         end_time: datetime | None = None,
+        lakehouse: Any = None,
     ) -> dict[str, MetricSeries]:
         """Fetch aligned hourly MetricSeries keyed by resource_id across all regions."""
         days = lookback_days or self.settings.lookback_days
-        anchor = _to_utc(end_time or datetime.now(UTC)).replace(
-            minute=0, second=0, microsecond=0
-        )
+        anchor = _to_utc(end_time or datetime.now(UTC)).replace(minute=0, second=0, microsecond=0)
         start_time = anchor - timedelta(days=days)
 
         by_region: dict[str, list[ResourceFinding]] = defaultdict(list)
@@ -105,6 +105,23 @@ class CloudWatchMetricsFetcher:
 
         if not by_region:
             return {}
+
+        cache_key: str | None = None
+        if lakehouse is not None and not self.settings.demo_mode:
+            sig = ",".join(
+                sorted(
+                    f"{f.region}:{f.resource_id}"
+                    for f in findings
+                    if f.resource_type in _METRIC_SPECS
+                )
+            )
+            cache_key = f"cw:{days}:{hashlib.sha256(f'{days}:{sig}'.encode()).hexdigest()[:24]}"
+            if (
+                cached := lakehouse.get_cached_metrics(
+                    cache_key, self.settings.metric_cache_ttl_minutes
+                )
+            ) is not None:
+                return cached
 
         tasks = [
             self.runner.run_blocking(
@@ -121,6 +138,8 @@ class CloudWatchMetricsFetcher:
         merged: dict[str, MetricSeries] = {}
         for region_map in regional_maps:
             merged.update(region_map)
+        if lakehouse is not None and cache_key is not None and merged:
+            lakehouse.put_cached_metrics(cache_key, merged)
         return merged
 
     def _fetch_region_metrics(

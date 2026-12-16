@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from botocore.exceptions import BotoCoreError, ClientError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -15,6 +16,7 @@ from rich.table import Table
 from cloudreaper.config import Settings, get_settings
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.ml.detector import WorkloadDetector
+from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
 from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
 from cloudreaper.scanners.network_s3 import NetworkS3Scanner
@@ -107,37 +109,44 @@ async def _execute_scan(
     started_at = utc_now()
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}"
 
-    if settings.demo_mode:
-        from moto import mock_aws
+    runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
+    try:
+        if settings.demo_mode:
+            from moto import mock_aws
 
-        from demo.seed_moto import configure_mock_aws_env, seed_aws_resources
+            from demo.seed_moto import configure_mock_aws_env, seed_aws_resources
 
-        configure_mock_aws_env()
-        with mock_aws():
-            seed_aws_resources()
+            configure_mock_aws_env()
+            with mock_aws():
+                seed_aws_resources()
+                ec2, rds, net = await asyncio.gather(
+                    EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
+                    RDSScanner(runner=runner, settings=settings).scan_all_regions(),
+                    NetworkS3Scanner(runner=runner, settings=settings).scan_all_regions(),
+                )
+                raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
+                metrics = await CloudWatchMetricsFetcher(
+                    runner=runner, settings=settings
+                ).fetch_for_findings(raw_findings, lookback_days=settings.lookback_days)
+        else:
             ec2, rds, net = await asyncio.gather(
-                EC2EBSScanner(settings=settings).scan_all_regions(),
-                RDSScanner(settings=settings).scan_all_regions(),
-                NetworkS3Scanner(settings=settings).scan_all_regions(),
+                EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
+                RDSScanner(runner=runner, settings=settings).scan_all_regions(),
+                NetworkS3Scanner(runner=runner, settings=settings).scan_all_regions(),
             )
-            raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
-            metrics = await CloudWatchMetricsFetcher(settings=settings).fetch_for_findings(
-                raw_findings, lookback_days=settings.lookback_days
-            )
-    else:
-        ec2, rds, net = await asyncio.gather(
-            EC2EBSScanner(settings=settings).scan_all_regions(),
-            RDSScanner(settings=settings).scan_all_regions(),
-            NetworkS3Scanner(settings=settings).scan_all_regions(),
-        )
-        raw_findings = [*ec2, *rds, *net]
-        metrics = await CloudWatchMetricsFetcher(settings=settings).fetch_for_findings(
-            raw_findings, lookback_days=settings.lookback_days
-        )
+            raw_findings = [*ec2, *rds, *net]
+            with FinOpsLakehouse(settings=settings) as cache_lake:
+                metrics = await CloudWatchMetricsFetcher(
+                    runner=runner, settings=settings
+                ).fetch_for_findings(
+                    raw_findings, lookback_days=settings.lookback_days, lakehouse=cache_lake
+                )
+    finally:
+        runner.shutdown()
 
     classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
-    engine = TerraformPatchEngine(tf_dir)
-    patches = engine.generate_patches(classified_findings, verdicts)
+    patches = TerraformPatchEngine(tf_dir).generate_patches(classified_findings, verdicts)
+    warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
 
     report = ScanReport(
         scan_id=scan_id,
@@ -148,6 +157,7 @@ async def _execute_scan(
         findings=classified_findings,
         verdicts=verdicts,
         patches=patches,
+        warnings=warnings,
     )
 
     with FinOpsLakehouse(settings=settings) as lake:
@@ -370,6 +380,61 @@ def export_ddl(
         console.print(f"[green]Wrote Athena DDL to {output}[/green]")
     else:
         typer.echo(ddl)
+
+
+@app.command()
+def doctor(
+    demo: Annotated[bool, typer.Option("--demo")] = False,
+    tf_dir: Annotated[Path, typer.Option("--tf-dir")] = Path("demo/sample_infra"),
+    data_dir: Annotated[Path | None, typer.Option("--data-dir")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Run pre-flight health checks for DuckDB, AWS STS auth, and Terraform AST."""
+    settings = _build_settings(demo=demo, data_dir=data_dir)
+    checks: list[dict[str, str]] = []
+    try:
+        with FinOpsLakehouse(settings=settings):
+            checks.append(
+                {"check": "duckdb_lakehouse", "status": "ok", "detail": str(settings.duckdb_path)}
+            )
+    except (OSError, RuntimeError, ValueError) as exc:
+        checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": str(exc)})
+    try:
+        blocks = TerraformPatchEngine(tf_dir).index_workspace()
+        checks.append(
+            {
+                "check": "terraform_ast",
+                "status": "ok" if blocks else "warn",
+                "detail": f"{len(blocks)} block(s) in {tf_dir}",
+            }
+        )
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        checks.append({"check": "terraform_ast", "status": "fail", "detail": str(exc)})
+    if settings.demo_mode:
+        checks.append(
+            {"check": "aws_identity", "status": "ok", "detail": "Offline moto sandbox mode"}
+        )
+    else:
+        try:
+            ident = create_boto_client("sts", settings.aws_regions[0]).get_caller_identity()  # type: ignore[attr-defined]
+            checks.append(
+                {
+                    "check": "aws_identity",
+                    "status": "ok",
+                    "detail": f"Account {ident.get('Account')}",
+                }
+            )
+        except (BotoCoreError, ClientError, OSError) as exc:
+            checks.append({"check": "aws_identity", "status": "warn", "detail": str(exc)})
+    if as_json:
+        typer.echo(json.dumps({"checks": checks}, indent=2))
+        return
+    tbl = Table(title="CloudReaper by InfraNerv — Pre-Flight Doctor")
+    for col in ("Check", "Status", "Detail"):
+        tbl.add_column(col)
+    for c in checks:
+        tbl.add_row(c["check"], c["status"].upper(), c["detail"])
+    console.print(tbl)
 
 
 def main() -> None:

@@ -309,9 +309,7 @@ def seed_aws_resources(seed: int = 42) -> SeededEnvironment:
         cw_primary,
         "AWS/RDS",
         "DBInstanceIdentifier",
-        build_hourly_series(
-            rds_id, "DatabaseConnections", "Count", cw_hours, "zero", now, seed
-        ),
+        build_hourly_series(rds_id, "DatabaseConnections", "Count", cw_hours, "zero", now, seed),
     )
 
     return SeededEnvironment(

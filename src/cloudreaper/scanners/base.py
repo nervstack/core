@@ -8,7 +8,8 @@ import logging
 import os
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -17,6 +18,7 @@ from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from cloudreaper.aws_runtime import ScanWarning
 from cloudreaper.config import Settings, get_settings
 from cloudreaper.schemas import ResourceFinding, ResourceType
 
@@ -286,14 +288,19 @@ def extract_tags(raw_tags: list[dict[str, str]] | None) -> dict[str, str]:
 
 
 class AsyncScanRunner:
-    """Bounds concurrent blocking boto3 thread calls with an event-loop-safe semaphore."""
+    """Bounded ThreadPoolExecutor + semaphore runner with partial-failure isolation."""
 
-    def __init__(self, max_concurrency: int = 10) -> None:
+    def __init__(self, max_concurrency: int = 16, max_workers: int = 16) -> None:
         if max_concurrency < 1:
             msg = f"max_concurrency must be >= 1, got {max_concurrency}"
             raise ValueError(msg)
         self._max_concurrency = max_concurrency
         self._semaphore: asyncio.Semaphore | None = None
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, max_workers),
+            thread_name_prefix="cloudreaper-aws",
+        )
+        self.warnings: list[ScanWarning] = []
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         if self._semaphore is None:
@@ -306,9 +313,40 @@ class AsyncScanRunner:
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> T:
-        """Execute a synchronous boto3 function in a worker thread under semaphore control."""
+        """Execute a synchronous boto3 function in a dedicated worker thread."""
         async with self._get_semaphore():
-            return await asyncio.to_thread(fn, *args, **kwargs)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs))
+
+    async def gather_tolerant(
+        self,
+        labeled_coros: Sequence[tuple[str, Coroutine[Any, Any, list[T]]]],
+    ) -> list[T]:
+        """Run regional coroutines concurrently and record errors as non-fatal warnings."""
+        if not labeled_coros:
+            return []
+        outcomes = await asyncio.gather(
+            *(coro for _, coro in labeled_coros),
+            return_exceptions=True,
+        )
+        merged: list[T] = []
+        for (scope, _), outcome in zip(labeled_coros, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, (KeyboardInterrupt, SystemExit)):
+                    raise outcome
+                code = (
+                    str(outcome.response.get("Error", {}).get("Code", "ClientError"))
+                    if isinstance(outcome, ClientError)
+                    else type(outcome).__name__
+                )
+                self.warnings.append(ScanWarning(scope=scope, code=code, message=str(outcome)))
+                continue
+            merged.extend(outcome)
+        return merged
+
+    def shutdown(self) -> None:
+        """Release worker pool threads."""
+        self._executor.shutdown(wait=False)
 
 
 class BaseScanner(ABC):
@@ -334,7 +372,8 @@ class BaseScanner(ABC):
     async def scan_all_regions(self, regions: list[str] | None = None) -> list[ResourceFinding]:
         """Concurrently scan all target regions and flatten the resulting findings."""
         target_regions = regions or self.settings.aws_regions
-        regional_batches = await asyncio.gather(
-            *(self.scan_region(region) for region in target_regions)
-        )
-        return [finding for batch in regional_batches for finding in batch]
+        labeled = [
+            (f"{self.__class__.__name__}:{region}", self.scan_region(region))
+            for region in target_regions
+        ]
+        return await self.runner.gather_tolerant(labeled)

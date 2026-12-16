@@ -264,6 +264,31 @@ class TerraformPatchEngine:
                 f"git checkout -- {block.relative_path}",
                 f"terraform apply -target={lifecycle_addr}",
             ]
+        elif action == ActionType.UPGRADE_GP3:
+            proposed_hcl = re.sub(r'(\btype\s*=\s*)"gp2"', r'\g<1>"gp3"', block.raw_hcl, count=1)
+            risk = RiskLevel.LOW
+            rollback_steps = [
+                f"git checkout -- {block.relative_path}",
+                f"terraform apply -target={block.address}",
+            ]
+        elif action == ActionType.ADD_VPC_ENDPOINT:
+            vpc = f"{block.address}.vpc_id"
+            sub = _unquote(block.attributes.get("subnet_id", "")).strip("${}")
+            if sub.startswith("aws_subnet.") and sub.endswith(".id"):
+                vpc = sub[:-3] + ".vpc_id"
+            proposed_hcl = (
+                f"{block.raw_hcl}\n\n"
+                f'resource "aws_vpc_endpoint" "{block.tf_name}_s3_gateway" {{\n'
+                f"  vpc_id            = {vpc}\n"
+                f'  service_name      = "com.amazonaws.{finding.region}.s3"\n'
+                f'  vpc_endpoint_type = "Gateway"\n}}'
+            )
+            risk = RiskLevel.LOW
+            ep = f"aws_vpc_endpoint.{block.tf_name}_s3_gateway"
+            rollback_steps = [
+                f"git checkout -- {block.relative_path}",
+                f"terraform destroy -target={ep}",
+            ]
 
         if proposed_hcl is None or proposed_hcl.strip() == block.raw_hcl.strip():
             return None

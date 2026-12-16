@@ -75,6 +75,23 @@ class WorkloadDetector:
         for finding in findings:
             series = metrics_map.get(finding.resource_id)
             verdict = self.classify_resource(finding, series)
+            if (
+                finding.resource_type == ResourceType.NAT_GATEWAY
+                and verdict.recommended_action == ActionType.NO_ACTION
+                and finding.metadata.get("vpc_id")
+                and finding.metadata.get("has_s3_gateway_endpoint") is False
+            ):
+                verdict = verdict.model_copy(
+                    update={
+                        "workload_pattern": WorkloadPattern.OVER_PROVISIONED,
+                        "recommended_action": ActionType.ADD_VPC_ENDPOINT,
+                        "confidence_score": 0.92,
+                        "rationale": (
+                            "Active NAT Gateway lacks a free S3 VPC Gateway Endpoint "
+                            "($0.045/GB egress tax)."
+                        ),
+                    }
+                )
             verdicts.append(verdict)
 
             savings = self._compute_savings(finding, verdict)
@@ -90,6 +107,22 @@ class WorkloadDetector:
         series: MetricSeries | None,
     ) -> MLVerdict:
         """Produce a safety-guarded MLVerdict for a single ResourceFinding."""
+        if (
+            finding.resource_type == ResourceType.EBS_VOLUME
+            and finding.state == "in-use"
+            and finding.metadata.get("volume_type") == "gp2"
+        ):
+            return MLVerdict(
+                resource_id=finding.resource_id,
+                workload_pattern=WorkloadPattern.OVER_PROVISIONED,
+                recommended_action=ActionType.UPGRADE_GP3,
+                confidence_score=0.97,
+                rationale=(
+                    "Attached EBS gp2 volume pays AWS 20% legacy storage markup. "
+                    "Migrate live to gp3 with zero downtime."
+                ),
+            )
+
         if finding.resource_type in {
             ResourceType.EBS_VOLUME,
             ResourceType.EBS_SNAPSHOT,
@@ -417,6 +450,10 @@ class WorkloadDetector:
             ratio = SCHEDULE_STOP_SAVINGS_RATIO
         elif verdict.recommended_action == ActionType.RIGHTSIZE:
             ratio = RIGHTSIZE_SAVINGS_RATIO
+        elif verdict.recommended_action == ActionType.UPGRADE_GP3:
+            ratio = 0.20
+        elif verdict.recommended_action == ActionType.ADD_VPC_ENDPOINT:
+            return min(finding.monthly_cost_usd, 18.0)
         else:
             return 0.0
 
