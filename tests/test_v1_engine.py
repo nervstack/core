@@ -125,3 +125,55 @@ def test_doctor_cli_demo_mode(tmp_path: Path) -> None:
     assert res.exit_code == 0
     payload = json.loads(res.stdout)
     assert all(item["status"] == "ok" for item in payload["checks"])
+
+
+def test_policy_guardrails_and_commitment_fusion(tmp_path: Path) -> None:
+    """Verify .cloudreaper.yaml blocks protected prod/tag resources and computes SP advisory."""
+    from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
+    from cloudreaper.scanners.commitments import CommitmentAdvisor
+    from cloudreaper.schemas import MLVerdict, WorkloadPattern
+
+    pol = ReaperPolicy.load()
+    prod_ec2 = ResourceFinding(
+        resource_id="i-prod01",
+        resource_type=ResourceType.EC2_INSTANCE,
+        region="us-east-1",
+        name="api-prod-1",
+        monthly_cost_usd=200.0,
+        estimated_monthly_savings_usd=200.0,
+        tags={"Environment": "production"},
+    )
+    ignored_ebs = ResourceFinding(
+        resource_id="vol-keep01",
+        resource_type=ResourceType.EBS_VOLUME,
+        region="us-east-1",
+        name="dr-replica",
+        monthly_cost_usd=50.0,
+        estimated_monthly_savings_usd=50.0,
+        tags={"ReaperIgnore": "true"},
+    )
+    verdicts = [
+        MLVerdict(
+            resource_id="i-prod01",
+            workload_pattern=WorkloadPattern.ZOMBIE,
+            recommended_action=ActionType.TERMINATE,
+            confidence_score=0.95,
+            rationale="Idle",
+        ),
+        MLVerdict(
+            resource_id="vol-keep01",
+            workload_pattern=WorkloadPattern.ZOMBIE,
+            recommended_action=ActionType.DELETE,
+            confidence_score=0.95,
+            rationale="Unattached",
+        ),
+    ]
+    upd_f, upd_v, notes = enforce_policy_guardrails([prod_ec2, ignored_ebs], verdicts, pol)
+    assert all(v.recommended_action == ActionType.NO_ACTION for v in upd_v)
+    assert all(f.estimated_monthly_savings_usd == 0.0 for f in upd_f)
+    assert len(notes) == 2
+
+    adv = CommitmentAdvisor().analyze(upd_f, upd_v, demo_mode=True)
+    assert adv["savings_plans_coverage_pct"] == 64.2
+    res = CliRunner().invoke(app, ["policy-check", "--json"])
+    assert res.exit_code == 0 and json.loads(res.stdout)["organization"] == "InfraNerv"

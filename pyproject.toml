@@ -5,12 +5,15 @@ build-backend = "hatchling.build"
 [project]
 name = "cloudreaper"
 dynamic = ["version"]
-description = "Predictive AWS FinOps & Automated Terraform Rightsizing Engine"
+description = "CloudReaper by InfraNerv — Predictive AWS FinOps & Automated Terraform Remediation Engine"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 authors = [
-    { name = "Ayush Yaduvanshi" },
+    { name = "Ayush Yaduvanshi", email = "ayush@infranerv.io" },
+]
+maintainers = [
+    { name = "InfraNerv Engineering" },
 ]
 keywords = ["aws", "finops", "terraform", "cloud", "ml", "duckdb"]
 dependencies = [
@@ -25,6 +28,7 @@ dependencies = [
     "duckdb",
     "pyarrow",
     "python-hcl2",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +51,10 @@ dev = [
     "pytest-asyncio",
     "ruff",
 ]
+
+[project.urls]
+Homepage = "https://infranerv.io"
+Repository = "https://github.com/AyushYaduvanshi/cloudreaper"
 
 [project.scripts]
 cloudreaper = "cloudreaper.cli:app"

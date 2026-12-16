@@ -16,8 +16,10 @@ from rich.table import Table
 from cloudreaper.config import Settings, get_settings
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.ml.detector import WorkloadDetector
+from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
 from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
+from cloudreaper.scanners.commitments import CommitmentAdvisor
 from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
 from cloudreaper.scanners.network_s3 import NetworkS3Scanner
 from cloudreaper.scanners.rds import RDSScanner
@@ -145,8 +147,23 @@ async def _execute_scan(
         runner.shutdown()
 
     classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
+    policy = ReaperPolicy.load(Path(".cloudreaper.yaml"))
+    classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
+        classified_findings, verdicts, policy
+    )
+    sp_info = CommitmentAdvisor().analyze(
+        classified_findings,
+        verdicts,
+        demo_mode=settings.demo_mode,
+        primary_region=settings.aws_regions[0],
+    )
     patches = TerraformPatchEngine(tf_dir).generate_patches(classified_findings, verdicts)
     warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
+    for note in policy_notes:
+        warnings.append({"scope": "policy_guardrail", "code": "BLOCKED_BY_POLICY", "message": note})
+    warnings.append(
+        {"scope": "savings_plans", "code": "SP_FUSION", "message": str(sp_info["advisory"])}
+    )
 
     report = ScanReport(
         scan_id=scan_id,
@@ -434,6 +451,26 @@ def doctor(
         tbl.add_column(col)
     for c in checks:
         tbl.add_row(c["check"], c["status"].upper(), c["detail"])
+    console.print(tbl)
+
+
+@app.command("policy-check")
+def policy_check(
+    policy_file: Annotated[Path, typer.Option("--policy")] = Path(".cloudreaper.yaml"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Validate .cloudreaper.yaml blast-radius and tag protection rules."""
+    pol = ReaperPolicy.load(policy_file)
+    if as_json:
+        typer.echo(pol.model_dump_json(indent=2))
+        return
+    tbl = Table(title=f"{pol.organization} — Active Blast-Radius Policy")
+    tbl.add_column("Rule")
+    tbl.add_column("Value")
+    tbl.add_row("Protected Envs", ", ".join(pol.protected_environments))
+    tbl.add_row("Blocked in Prod", ", ".join(a.value for a in pol.blocked_actions_in_protected_env))
+    tbl.add_row("Max Cost / Patch", f"${pol.blast_radius.max_monthly_cost_usd_per_patch:.2f}/mo")
+    tbl.add_row("Max Patches / Run", str(pol.blast_radius.max_patches_per_run))
     console.print(tbl)
 
 

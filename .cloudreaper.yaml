@@ -1,0 +1,16 @@
+version: 1
+organization: InfraNerv
+excluded_tags:
+  ReaperIgnore: ["true", "1", "yes"]
+  DisasterRecovery: ["true", "warm-standby"]
+protected_environments:
+  - production
+  - prod
+blocked_actions_in_protected_env:
+  - terminate
+excluded_name_prefixes:
+  - core-
+  - prod-db-
+blast_radius:
+  max_monthly_cost_usd_per_patch: 750.0
+  max_patches_per_run: 25
