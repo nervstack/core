@@ -85,6 +85,7 @@ class ResourceFinding(StrictSchema):
 
     resource_id: str = Field(min_length=1)
     resource_type: ResourceType
+    cloud_provider: str = Field(default="aws", description="Cloud vendor (aws, gcp, azure)")
     region: str = Field(min_length=1)
     name: str | None = None
     instance_type_or_tier: str | None = None
