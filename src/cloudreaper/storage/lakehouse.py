@@ -174,6 +174,27 @@ class FinOpsLakehouse:
             """
         )
 
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS terraform_patches (
+                scan_id VARCHAR NOT NULL,
+                finding_id VARCHAR NOT NULL,
+                target_file VARCHAR NOT NULL,
+                resource_block VARCHAR NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                action_type VARCHAR NOT NULL,
+                original_hcl VARCHAR NOT NULL,
+                proposed_hcl VARCHAR NOT NULL,
+                unified_diff VARCHAR NOT NULL,
+                monthly_savings_usd DOUBLE NOT NULL,
+                risk_level VARCHAR NOT NULL,
+                rollback_steps_json VARCHAR NOT NULL,
+                PRIMARY KEY (scan_id, finding_id, resource_block)
+            )
+            """
+        )
+
     def _upsert_arrow_table(self, target_table: str, arrow_table: pa.Table) -> int:
         """Register a PyArrow Table zero-copy in DuckDB and upsert into target_table."""
         if arrow_table.num_rows == 0:
@@ -271,6 +292,28 @@ class FinOpsLakehouse:
             n_findings = self._upsert_arrow_table("findings", findings_table)
             n_verdicts = self._upsert_arrow_table("verdicts", verdicts_table)
             n_metrics = self._upsert_arrow_table("metrics", metrics_table)
+            self._conn.execute("DELETE FROM terraform_patches WHERE scan_id = ?", [scan_id])
+            for patch in report.patches:
+                self._conn.execute(
+                    """
+                    INSERT INTO terraform_patches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        scan_id,
+                        patch.finding_id,
+                        patch.target_file,
+                        patch.resource_block,
+                        patch.start_line,
+                        patch.end_line,
+                        patch.action_type.value,
+                        patch.original_hcl,
+                        patch.proposed_hcl,
+                        patch.unified_diff,
+                        patch.monthly_savings_usd,
+                        patch.risk_level.value,
+                        json.dumps(patch.rollback_steps),
+                    ],
+                )
             self._conn.execute("COMMIT")
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -442,6 +485,36 @@ class FinOpsLakehouse:
             }
             for row in rows
         ]
+
+    def get_patches_for_scan(self, scan_id: str | None = None) -> list[dict[str, Any]]:
+        """Return persisted Terraform patches for a given scan_id."""
+        target_id = self._resolve_target_scan_id(scan_id)
+        if not target_id:
+            return []
+
+        cols = [
+            str(r[1])
+            for r in self._conn.execute("PRAGMA table_info('terraform_patches')").fetchall()
+        ]
+        if not cols:
+            return []
+
+        select_cols = [c for c in cols if c != "scan_id"]
+        query = (
+            f"SELECT {', '.join(select_cols)} FROM terraform_patches "  # noqa: S608
+            "WHERE scan_id = ? ORDER BY monthly_savings_usd DESC, resource_block ASC"
+        )
+        rows = self._conn.execute(query, [target_id]).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(select_cols, row, strict=True))
+            if "rollback_steps_json" in item:
+                raw_steps = item.pop("rollback_steps_json")
+                item["rollback_steps"] = json.loads(raw_steps) if raw_steps else []
+            if "monthly_savings_usd" in item and item["monthly_savings_usd"] is not None:
+                item["monthly_savings_usd"] = float(item["monthly_savings_usd"])
+            results.append(item)
+        return results
 
     def generate_athena_ddl(
         self,
