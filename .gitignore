@@ -1,0 +1,28 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & Cloud Credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Terraform State & Local Cache
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan.binary
+
+# Local Data Lake & DuckDB Databases
+data/
+*.duckdb
+*.duckdb.wal
+*.parquet
