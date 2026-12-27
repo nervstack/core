@@ -5,13 +5,10 @@
 `pyproject.toml` defines the Hatchling build, Typer console script and tool settings.
 Python 3.11 is the floor. CI targets 3.11–3.14. The Docker base uses 3.12.
 
-| Under `src/cloudreaper/` | Responsibility |
-| --- | --- |
-| `cli.py`, `api/server.py`, `dashboard/` | Typer and FastAPI share the scan pipeline. FastAPI serves the bundled HTML. |
-| `scanners/`, `aws_runtime.py`, `config.py` | Regional boto3 calls use asyncio and bounded worker threads. Pydantic settings read `CLOUDREAPER_*` and `.env`. |
-| `demo/` | Synthetic Moto resources, hourly signals and a Terraform example. |
-| `schemas.py`, `ml/`, `policy.py` | Pydantic records, NumPy, statsmodels and scikit-learn analysis, then policy checks. The scientific stack includes pandas. |
-| `iac/`, `storage/` | python-hcl2 previews, DuckDB persistence and PyArrow/Parquet export. |
+See [architecture](architecture.md) for module responsibilities and data flow,
+[limitations](limitations.md) for safety boundaries and [contributing](../CONTRIBUTING.md)
+for review conventions. Record planning changes in the [roadmap](roadmap.md).
+Keep quick-start examples in the README and verification steps here.
 
 `tests/` contains pytest unit and integration tests. `deploy/` contains an example
 read-only IAM policy. No AWS setup is needed for development. The tracked
@@ -40,7 +37,10 @@ python -m build
 ```
 
 The default build produces the source archive and builds its wheel from that
-archive. Verify the wheel alone in a second environment, outside the repository.
+archive. Check both archives for `LICENSE` and the unchanged `NOTICE`.
+Hatchling should emit `License-Expression: Apache-2.0` and both license file
+entries. Keep these files in the Docker build context too.
+Verify the wheel alone in a second environment outside the repository.
 
 ```sh
 work=$(mktemp -d)

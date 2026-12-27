@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AWS_EC2_METADATA_DISABLED=true
 
 WORKDIR /app
-COPY pyproject.toml README.md NOTICE ./
+COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/cloudreaper/ ./src/cloudreaper/
 RUN python -m pip install --no-cache-dir . \
     && useradd --create-home --user-group cloudreaper

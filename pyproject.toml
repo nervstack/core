@@ -8,7 +8,8 @@ dynamic = ["version"]
 description = "Local-first AWS FinOps analysis and reviewable Terraform recommendations"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [
     { name = "Ayush Yaduvanshi", email = "ayush@infranerv.io" },
 ]
@@ -72,7 +73,9 @@ include = [
     "/src/cloudreaper/demo/sample_infra/main.tf",
     "/tests/**/*.py",
     "/docs/**/*.md",
-    "/NOTICE",
+    "/AGENTS.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
 ]
 
 [tool.ruff]

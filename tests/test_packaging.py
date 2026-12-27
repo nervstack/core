@@ -21,6 +21,8 @@ def test_installed_entry_points() -> None:
     (cli,) = package.entry_points.select(group="console_scripts", name="cloudreaper")
     assert cli.load() is app
     assert package.version == api.version
+    assert package.metadata["License-Expression"] == "Apache-2.0"
+    assert set(package.metadata.get_all("License-File", [])) == {"LICENSE", "NOTICE"}
 
 
 def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
