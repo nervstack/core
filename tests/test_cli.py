@@ -5,24 +5,26 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
-from nervstack.cli import app
+from nervstack.cli import ExportError, _write_pr_bundle, app
 from nervstack.demo import SAMPLE_INFRA
+from nervstack.schemas import ScanReport
 
 runner = CliRunner()
 
 
-def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
-    """Verify scan --demo, PR bundle export, report --json, patch --apply, and export-ddl."""
+def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify demo scans, reports, proposal bundles and SQL text exports."""
+    monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "lake_data"
     pr_dir = tmp_path / "pr_bundle"
     tf_copy_dir = tmp_path / "infra"
     tf_copy_dir.mkdir()
-    (tf_copy_dir / "main.tf").write_text(
-        (SAMPLE_INFRA / "main.tf").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    source = tf_copy_dir / "main.tf"
+    original = (SAMPLE_INFRA / "main.tf").read_bytes()
+    source.write_bytes(original)
 
     scan_res = runner.invoke(
         app,
@@ -47,6 +49,22 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
 
     patches_data = json.loads((pr_dir / "patches.json").read_text(encoding="utf-8"))
     assert len(patches_data) == 8
+    assert source.read_bytes() == original
+
+    preview = runner.invoke(
+        app, ["patch", "--demo", "--tf-dir", str(tf_copy_dir), "--output-dir", "preview"]
+    )
+    assert preview.exit_code == 0, preview.output
+    assert "--- a/infra/main.tf" in preview.output
+    assert "+++ b/infra/main.tf" in preview.output
+    assert "+removed {" in preview.output
+    bundle = tmp_path / "preview"
+    assert len(json.loads((bundle / "patches.json").read_text())) == 8
+    assert "+removed {" in (bundle / "remediation.patch").read_text()
+    summary = (bundle / "PR_SUMMARY.md").read_text()
+    assert "Synthetic demo" in summary and "For review only" in summary
+    assert "Savings are estimates" in summary
+    assert source.read_bytes() == original
 
     report_res = runner.invoke(
         app,
@@ -64,3 +82,91 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
     assert ddl_res.exit_code == 0, ddl_res.output
     assert "CREATE EXTERNAL TABLE IF NOT EXISTS" in ddl_res.output
     assert "nervstack-finops-lake" in ddl_res.output
+
+    ddl_file = tmp_path / "sql" / "lake.sql"
+    exported = runner.invoke(app, ["export-ddl", "--output", str(ddl_file)])
+    assert exported.exit_code == 0
+    assert "CREATE EXTERNAL TABLE IF NOT EXISTS" in ddl_file.read_text()
+
+
+@pytest.mark.parametrize("alias", ["main.tf", "MAIN.TF.JSON", "vars.tfvars", "symlink", "hardlink"])
+def test_ddl_rejects_terraform_destinations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    destination = tmp_path / alias
+    source = tmp_path / "source.tf" if alias in {"symlink", "hardlink"} else destination
+    original = b"# original\r\n"
+    source.write_bytes(original)
+    if alias == "symlink":
+        destination.symlink_to(source)
+    elif alias == "hardlink":
+        destination.hardlink_to(source)
+
+    result = runner.invoke(app, ["export-ddl", "--output", str(destination)])
+    assert result.exit_code == 1
+    assert "export" in result.output.lower()
+    assert source.read_bytes() == original
+    assert destination.samefile(source)
+
+
+@pytest.mark.parametrize("name", ["patches.json", "remediation.patch", "PR_SUMMARY.md"])
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_bundle_preflights_every_member(tmp_path: Path, name: str, link: str) -> None:
+    source = tmp_path / "main.tf"
+    original = b"# unchanged\r\n"
+    source.write_bytes(original)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    alias = bundle / name
+    if link == "symlink":
+        alias.symlink_to(source)
+    else:
+        alias.hardlink_to(source)
+    with pytest.raises(ExportError, match="links"):
+        _write_pr_bundle(bundle, ScanReport(scan_id="scan-test"), [], {})
+    assert source.read_bytes() == original
+    assert list(bundle.iterdir()) == [alias]
+    assert alias.samefile(source)
+
+
+def test_existing_regular_bundle_can_be_refreshed(tmp_path: Path) -> None:
+    report = ScanReport(scan_id="scan-test", account_mode="live")
+    summary = tmp_path / "PR_SUMMARY.md"
+    summary.write_text("old summary")
+    _write_pr_bundle(tmp_path, report, [], {})
+    content = summary.read_text()
+    assert "For review only" in content and "Savings are estimates" in content
+    assert "Synthetic demo" not in content
+    assert json.loads((tmp_path / "patches.json").read_text()) == []
+    assert (tmp_path / "remediation.patch").read_bytes() == b""
+
+
+def test_bundle_rejects_source_path_and_staging_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = ScanReport(scan_id="scan-test")
+    source = tmp_path / "main.tf"
+    original = b"# original\r\n"
+    source.write_bytes(original)
+    with pytest.raises(ExportError, match="Terraform"):
+        _write_pr_bundle(source, report, [], {})
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    prior = bundle / "patches.json"
+    prior.write_bytes(b"[]")
+    write = Path.write_text
+
+    def fail_summary(path: Path, content: str, **kwargs: str) -> int:
+        if path.name == "PR_SUMMARY.md":
+            raise OSError("private path")
+        return write(path, content, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_summary)
+    with pytest.raises(ExportError, match="Cannot export") as error:
+        _write_pr_bundle(bundle, report, [], {})
+    assert "private path" not in str(error.value)
+    assert list(bundle.iterdir()) == [prior]
+    assert prior.read_bytes() == b"[]"
+    assert source.read_bytes() == original

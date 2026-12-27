@@ -113,7 +113,13 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
     assert by_id["nat-active01"].recommended_action == ActionType.ADD_VPC_ENDPOINT
 
     engine = TerraformPatchEngine(tmp_path)
-    rendered = engine.preview_patched_files(engine.generate_patches(findings, verdicts))
+    original = tf_file.read_bytes()
+    patches = engine.generate_patches(findings, verdicts)
+    for patch in patches:
+        guidance = " ".join(patch.rollback_steps).lower()
+        assert "review" in guidance and "terraform " not in guidance and "git " not in guidance
+    rendered = engine.preview_patched_files(patches)
+    assert tf_file.read_bytes() == original
     patched_hcl = next(iter(rendered.values()))
     assert 'type              = "gp3"' in patched_hcl
     assert 'resource "aws_vpc_endpoint" "egress_nat_s3_gateway"' in patched_hcl

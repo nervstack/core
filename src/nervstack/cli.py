@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import stat
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 
 import typer
@@ -17,7 +19,7 @@ from rich.table import Table
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
 from nervstack.config import Settings, get_settings
 from nervstack.demo import SAMPLE_INFRA
-from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
@@ -61,8 +63,45 @@ def _build_settings(
 def _terraform_dir(tf_dir: Path | None, demo: bool) -> Path:
     """Use bundled examples only in demo mode. Preserve the live workspace default."""
     if tf_dir is not None:
+        if not tf_dir.is_dir():
+            raise TerraformPreviewError("Choose an existing Terraform workspace directory.")
         return tf_dir
     return SAMPLE_INFRA if demo else Path("demo/sample_infra")
+
+
+class ExportError(ValueError):
+    """An artifact destination is unsafe or could not be written."""
+
+
+_TERRAFORM_SUFFIXES = (".tf", ".tf.json", ".tfvars", ".tfvars.json", ".tfstate")
+
+
+def _export_text(directory: Path, artifacts: dict[str, str]) -> None:
+    """Preflight all destinations, then publish regular files without following links."""
+    try:
+        if directory.name.lower().endswith(_TERRAFORM_SUFFIXES):
+            raise ExportError("Choose an export directory without a Terraform file extension.")
+        for name in artifacts:
+            if not name or name.lower().endswith(_TERRAFORM_SUFFIXES):
+                raise ExportError("Choose an export file outside Terraform source and state.")
+            try:
+                info = (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ExportError("Choose regular export files without symbolic or hard links.")
+
+        # Stage beside the destinations so a late link cannot redirect a truncating write.
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            for name, content in artifacts.items():
+                staged = Path(staging) / name
+                staged.touch(mode=0o600, exist_ok=False)
+                staged.write_text(content, encoding="utf-8")
+            for name in artifacts:
+                (Path(staging) / name).replace(directory / name)
+    except (OSError, UnicodeError) as exc:
+        raise ExportError("Cannot export artifacts. Check the directory and permissions.") from exc
 
 
 def _write_pr_bundle(
@@ -71,28 +110,19 @@ def _write_pr_bundle(
     patches: list[TerraformPatch],
     patched_files: dict[str, str],
 ) -> None:
-    """Write PR dry-run bundle artifacts (patches.json, remediation.patch, PR_SUMMARY.md)."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+    """Export proposals and estimated savings for human review."""
     patches_payload = [p.model_dump(mode="json") for p in patches]
-    (output_dir / "patches.json").write_text(
-        json.dumps(patches_payload, indent=2),
-        encoding="utf-8",
-    )
-
     combined_diff = "\n".join(p.unified_diff for p in patches if p.unified_diff)
-    (output_dir / "remediation.patch").write_text(
-        (combined_diff + "\n") if combined_diff else "",
-        encoding="utf-8",
-    )
-
     total_patch_savings = round(sum(p.monthly_savings_usd for p in patches), 2)
     lines = [
-        f"# NervStack — Remediation PR ({report.scan_id})",
+        f"# NervStack — Terraform proposals ({report.scan_id})",
         "",
-        f"- **Monthly Spend Audited:** ${report.total_monthly_spend_usd:,.2f}",
-        f"- **Total Recoverable Savings:** ${report.total_potential_savings_usd:,.2f}/mo",
-        f"- **IaC-Backed Patch Savings:** ${total_patch_savings:,.2f}/mo "
+        "For review only. No source or infrastructure was changed. Savings are estimates.",
+        "HCL syntax checks do not verify resource identity, provider behavior or safety.",
+        "",
+        f"- **Estimated Monthly Spend:** ${report.total_monthly_spend_usd:,.2f}",
+        f"- **Estimated Potential Savings:** ${report.total_potential_savings_usd:,.2f}/mo",
+        f"- **Estimated Savings from Proposals:** ${total_patch_savings:,.2f}/mo "
         f"across {len(patches)} patch(es)",
         "",
         "## Proposed Terraform Changes",
@@ -107,13 +137,20 @@ def _write_pr_bundle(
         )
 
     if patched_files:
-        lines.extend(["", "## AST-Validated Target Files", ""])
+        lines.extend(["", "## Files Previewed in Memory (HCL Syntax Only)", ""])
         for rel_path in sorted(patched_files):
             lines.append(f"- `{rel_path}`")
 
     if report.account_mode == "demo":
         lines.insert(2, "**Synthetic demo data. Do not deploy these changes.**\n")
-    (output_dir / "PR_SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _export_text(
+        output_dir,
+        {
+            "patches.json": json.dumps(patches_payload, indent=2),
+            "remediation.patch": combined_diff + "\n" if combined_diff else "",
+            "PR_SUMMARY.md": "\n".join(lines) + "\n",
+        },
+    )
 
 
 async def _execute_scan(
@@ -187,10 +224,16 @@ async def _execute_scan(
     return report, metrics
 
 
-def _run_cli_scan(settings: Settings, tf_dir: Path) -> ScanReport:
+def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | None) -> ScanReport:
+    if settings.demo_mode:
+        console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
     try:
+        tf_dir = _terraform_dir(tf_dir, settings.demo_mode)
         report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
-    except (AWSReadOnlyViolation, AWSScanInProgress) as exc:
+        rendered = TerraformPatchEngine(tf_dir).preview_patched_files(report.patches)
+        if output_dir is not None:
+            _write_pr_bundle(output_dir, report, report.patches, rendered)
+    except (AWSReadOnlyViolation, AWSScanInProgress, TerraformPreviewError, ExportError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     return report
@@ -220,7 +263,7 @@ def scan(
     ] = None,
     output_dir: Annotated[
         Path | None,
-        typer.Option("--output-dir", help="Export GitHub PR dry-run bundle artifacts here."),
+        typer.Option("--output-dir", help="Export a local proposal bundle for review."),
     ] = None,
 ) -> None:
     """Scan AWS resources, run hybrid ML workload detection, and persist to lakehouse."""
@@ -230,15 +273,7 @@ def scan(
         lookback_days=lookback_days,
         data_dir=data_dir,
     )
-    tf_dir = _terraform_dir(tf_dir, demo)
-    if demo:
-        console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
-    report = _run_cli_scan(settings, tf_dir)
-
-    engine = TerraformPatchEngine(tf_dir)
-    patched_files = engine.preview_patched_files(report.patches) if report.patches else {}
-    if output_dir is not None:
-        _write_pr_bundle(output_dir, report, report.patches, patched_files)
+    report = _run_cli_scan(settings, tf_dir, output_dir)
 
     verdict_by_id = {v.resource_id: v for v in report.verdicts}
     table = Table(title=f"NervStack Scan Summary ({report.scan_id})")
@@ -269,9 +304,9 @@ def scan(
     console.print(
         Panel(
             f"Monthly Spend: [bold]${report.total_monthly_spend_usd:,.2f}[/bold] | "
-            f"Recoverable Savings: [bold green]"
+            f"Estimated Savings: [bold green]"
             f"${report.total_potential_savings_usd:,.2f}/mo[/bold green] | "
-            f"Terraform Patches: [bold]{len(report.patches)}[/bold]",
+            f"Terraform Previews: [bold]{len(report.patches)}[/bold]",
             title="NervStack",
         )
     )
@@ -353,40 +388,18 @@ def patch(
     ] = False,
     tf_dir: Annotated[
         Path | None,
-        typer.Option("--tf-dir", help="Terraform workspace directory to patch."),
+        typer.Option("--tf-dir", help="Terraform workspace to read for proposals."),
     ] = None,
-    apply: Annotated[
-        bool,
-        typer.Option("--apply", help="Write AST-validated HCL changes to target .tf files."),
-    ] = False,
     output_dir: Annotated[
         Path | None,
-        typer.Option("--output-dir", help="Export PR dry-run bundle artifacts here."),
+        typer.Option("--output-dir", help="Export a local proposal bundle for review."),
     ] = None,
 ) -> None:
-    """Generate AST-validated Terraform HCL patches and unified diffs."""
-    settings = _build_settings(demo=demo)
-    tf_dir = _terraform_dir(tf_dir, demo)
-    if apply and tf_dir.resolve() == SAMPLE_INFRA:
-        raise typer.BadParameter("Specify --tf-dir with a writable copy of the demo fixture")
-    if demo:
-        console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
-    report_obj = _run_cli_scan(settings, tf_dir)
-    engine = TerraformPatchEngine(tf_dir)
-    patched_files = engine.preview_patched_files(report_obj.patches) if report_obj.patches else {}
-
-    if output_dir is not None:
-        _write_pr_bundle(output_dir, report_obj, report_obj.patches, patched_files)
-
-    if apply and patched_files:
-        for rel_file, new_content in patched_files.items():
-            target = engine.resolve_patch_file(rel_file)
-            target.write_text(new_content, encoding="utf-8")
-            console.print(f"[green]Applied AST-validated HCL to {target}[/green]")
-    else:
-        for p in report_obj.patches:
-            console.print(f"[bold]{p.resource_block}[/bold] ({p.action_type.value})")
-            console.print(p.unified_diff)
+    """Preview Terraform proposals as unified diffs. Only HCL syntax is checked."""
+    report = _run_cli_scan(_build_settings(demo=demo), tf_dir, output_dir)
+    for patch in report.patches:
+        console.print(f"[bold]{patch.resource_block}[/bold] ({patch.action_type.value})")
+        console.print(patch.unified_diff, markup=False, highlight=False)
 
 
 @app.command("export-ddl")
@@ -410,8 +423,11 @@ def export_ddl(
         ddl = lake.generate_athena_ddl(s3_bucket=bucket, database_name=database)
 
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(ddl, encoding="utf-8")
+        try:
+            _export_text(output.parent, {output.name: ddl})
+        except ExportError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
         console.print(f"[green]Wrote Athena DDL to {output}[/green]")
     else:
         typer.echo(ddl)
@@ -424,9 +440,8 @@ def doctor(
     data_dir: Annotated[Path | None, typer.Option("--data-dir")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Run pre-flight health checks for DuckDB, AWS STS auth, and Terraform AST."""
+    """Run pre-flight health checks for DuckDB, AWS STS auth, and Terraform HCL syntax."""
     settings = _build_settings(demo=demo, data_dir=data_dir)
-    tf_dir = _terraform_dir(tf_dir, demo)
     checks: list[dict[str, str]] = []
     try:
         with FinOpsLakehouse(settings=settings):
@@ -436,6 +451,7 @@ def doctor(
     except (OSError, RuntimeError, ValueError) as exc:
         checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": str(exc)})
     try:
+        tf_dir = _terraform_dir(tf_dir, demo)
         blocks = TerraformPatchEngine(tf_dir).index_workspace()
         checks.append(
             {

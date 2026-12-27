@@ -7,10 +7,12 @@ import os
 import socket
 from importlib.metadata import distribution
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
 
+from nervstack import cli
 from nervstack.api.server import app as api
 from nervstack.cli import app
 from nervstack.config import Settings
@@ -90,9 +92,21 @@ def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert list((tmp_path / "lake").rglob("*.parquet"))
 
 
-def test_cli_rejects_writes_to_bundled_fixture() -> None:
+def test_cli_rejects_apply_before_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
     before = (SAMPLE_INFRA / "main.tf").read_bytes()
-    result = CliRunner().invoke(app, ["patch", "--demo", "--apply"])
-    assert result.exit_code == 2
-    assert "writable copy" in result.output
+    unexpected = Mock(side_effect=AssertionError("No scan, storage or export expected"))
+    for name in ("_build_settings", "_execute_scan", "FinOpsLakehouse", "_write_pr_bundle"):
+        monkeypatch.setattr(cli, name, unexpected)
+
+    runner = CliRunner()
+    help_result = runner.invoke(app, ["patch", "--help"])
+    assert help_result.exit_code == 0
+    assert "Preview" in help_result.output and "--apply" not in help_result.output
+    for options in ([], ["--tf-dir", ".", "--output-dir", "bundle"]):
+        result = runner.invoke(app, ["patch", "--demo", "--apply", *options])
+        assert result.exit_code == 2
+        assert "--apply" in result.output
+    unexpected.assert_not_called()
+    assert not list(tmp_path.iterdir())
     assert (SAMPLE_INFRA / "main.tf").read_bytes() == before

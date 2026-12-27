@@ -1,7 +1,7 @@
 # NervStack community roadmap
 
-Work proceeds in sequence. The NervStack rename is maintenance between
-CR-003 and CR-004. It leaves the [preview limitations](limitations.md) in place.
+Work proceeds in sequence. Terraform remediation is proposal-only.
+See the [preview limitations](limitations.md) before reviewing changes.
 
 ## CR-001–007 · Foundation and security
 
@@ -10,8 +10,8 @@ CR-003 and CR-004. It leaves the [preview limitations](limitations.md) in place.
 | CR-001 | Repository foundation and packaging | Complete |
 | CR-002 | Documentation and licensing | Complete |
 | CR-003 | Read-only AWS enforcement and concurrency | Complete |
-| CR-004 | Remove unsafe modification paths | **Next** |
-| CR-005 | Local API and filesystem security | Planned |
+| CR-004 | Remove unsafe modification paths | Complete |
+| CR-005 | Local API and filesystem security | **Next** |
 | CR-006 | Data sufficiency and snapshot protection | Planned |
 | CR-007 | Release CI and distribution | Planned |
 

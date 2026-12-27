@@ -32,8 +32,9 @@ explain potential waste and propose reviewable Terraform changes.
 
 - Keep essential infrastructure safety checks open source. Provider access is
   default-deny and read-only. AI must never override deterministic safety policies.
-  Never autonomously modify or delete infrastructure.
-  Terraform changes require customer-controlled review and validation.
+  Generate proposals only. Never modify infrastructure, rewrite Terraform
+  source, execute Terraform or include executable recovery commands.
+  Keep HCL syntax checks in memory. Customers control review and validation.
 - Missing telemetry never proves inactivity. Never claim an optimization is safe
   without sufficient evidence.
 - Never put credentials, private Terraform state or customer infrastructure data in

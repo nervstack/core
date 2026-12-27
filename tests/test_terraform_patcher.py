@@ -1,16 +1,18 @@
-"""Unit and integration tests for the AST-validated Terraform HCL patch engine."""
+"""Unit and integration tests for the in-memory Terraform proposal engine."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 import hcl2
+import pytest
 
 from nervstack.config import Settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.demo.seed_moto import synthetic_aws
-from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
 from nervstack.scanners.ec2_ebs import EC2EBSScanner
@@ -22,12 +24,22 @@ from nervstack.schemas import (
     ResourceFinding,
     ResourceType,
     RiskLevel,
+    TerraformPatch,
     WorkloadPattern,
 )
 
 
+def _check_recovery_guidance(patches: list[TerraformPatch]) -> None:
+    for patch in patches:
+        guidance = " ".join(patch.rollback_steps)
+        assert "review" in guidance.lower()
+        assert not re.search(r"\b(terraform|tofu|git|aws)\s+|-target=", guidance, re.I)
+
+
 def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
     """Verify all 8 sample_infra blocks patch cleanly and round-trip through python-hcl2."""
+
+    original = (SAMPLE_INFRA / "main.tf").read_bytes()
 
     async def _run() -> list[object]:
         with synthetic_aws():
@@ -49,6 +61,8 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
 
     patches, rendered = asyncio.run(_run())  # type: ignore[misc]
     assert len(patches) == 8
+    _check_recovery_guidance(patches)
+    assert (SAMPLE_INFRA / "main.tf").read_bytes() == original
     assert "sample_infra/main.tf" in rendered
 
     by_addr = {p.resource_block: p for p in patches}
@@ -66,6 +80,8 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
     assert zombie_patch.action_type == ActionType.TERMINATE
     assert "from = aws_instance.zombie_etl_1" in zombie_patch.proposed_hcl
     assert "destroy = true" in zombie_patch.proposed_hcl
+    assert "Safe to terminate" not in zombie_patch.proposed_hcl
+    assert "cannot restore deleted resources" in " ".join(zombie_patch.rollback_steps)
 
     # Idle RDS gets HIGH blast-radius risk rating
     rds_patch = by_addr["aws_db_instance.idle_reporting_db"]
@@ -78,7 +94,7 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
 
 
 def test_terraform_patcher_rightsize_and_s3_lifecycle(tmp_path: Path) -> None:
-    """Verify in-place tier rightsizing and S3 incomplete multipart lifecycle injection."""
+    """Verify proposed tier rightsizing and S3 incomplete multipart lifecycle injection."""
     tf_dir = tmp_path / "infra"
     tf_dir.mkdir()
     tf_file = tf_dir / "workloads.tf"
@@ -137,9 +153,11 @@ resource "aws_s3_bucket" "data_lake" {
         ),
     ]
 
+    original = tf_file.read_bytes()
     engine = TerraformPatchEngine(tf_dir)
     patches = engine.generate_patches(findings, verdicts)
     assert len(patches) == 2
+    _check_recovery_guidance(patches)
 
     rendered = engine.preview_patched_files(patches)
     patched_hcl = rendered["infra/workloads.tf"]
@@ -147,9 +165,55 @@ resource "aws_s3_bucket" "data_lake" {
     assert "aws_s3_bucket_lifecycle_configuration" in patched_hcl
     assert "days_after_initiation = 7" in patched_hcl
     hcl2.loads(patched_hcl)
+    assert tf_file.read_bytes() == original
+
+    invalid = patches[0].model_copy(update={"proposed_hcl": "private_field = {"})
+    with pytest.raises(TerraformPreviewError, match="HCL syntax") as error:
+        engine.preview_patched_files([invalid, patches[1]])
+    assert "private_field" not in str(error.value)
+    assert tf_file.read_bytes() == original
 
 
 def test_demo_is_not_part_of_an_enclosing_workspace() -> None:
     """Scanning a checkout or installed package must not discover its demo as customer HCL."""
     assert TerraformPatchEngine(SAMPLE_INFRA.parent).index_workspace() == []
     assert len(TerraformPatchEngine(SAMPLE_INFRA).index_workspace()) == 8
+
+
+def test_index_propagates_unexpected_parser_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_parse(source: str) -> None:
+        raise RuntimeError(source)
+
+    original = b"# private content"
+    source = tmp_path / "main.tf"
+    source.write_bytes(original)
+    monkeypatch.setattr(hcl2, "loads", fail_parse)
+    with pytest.raises(TerraformPreviewError, match="Cannot parse") as error:
+        TerraformPatchEngine(tmp_path).index_workspace()
+    assert "private content" not in str(error.value)
+    assert source.read_bytes() == original
+
+
+def test_workspace_links_cannot_escape_to_other_source(tmp_path: Path) -> None:
+    workspace = tmp_path / "infra"
+    workspace.mkdir()
+    external = tmp_path / "main.tf"
+    original = (SAMPLE_INFRA / "main.tf").read_bytes()
+    external.write_bytes(original)
+    (workspace / "main.tf").symlink_to(external)
+    engine = TerraformPatchEngine(workspace)
+    assert engine.index_workspace() == []
+    with pytest.raises(FileNotFoundError):
+        engine.resolve_patch_file("../main.tf")
+    assert external.read_bytes() == original
+
+
+@pytest.mark.parametrize("original", [b"\xff", b'resource "aws_instance" "broken" {{{'])
+def test_unusable_source_fails_indexing(tmp_path: Path, original: bytes) -> None:
+    source = tmp_path / "main.tf"
+    source.write_bytes(original)
+    with pytest.raises(TerraformPreviewError):
+        TerraformPatchEngine(tmp_path).index_workspace()
+    assert source.read_bytes() == original

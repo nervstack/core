@@ -5,27 +5,32 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from nervstack import __version__
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
-from nervstack.cli import _build_settings, _execute_scan, _terraform_dir, _write_pr_bundle
-from nervstack.demo import SAMPLE_INFRA
-from nervstack.iac.terraform_patcher import TerraformPatchEngine
-from nervstack.schemas import ScanReport, TerraformPatch
+from nervstack.cli import (
+    ExportError,
+    _build_settings,
+    _execute_scan,
+    _terraform_dir,
+    _write_pr_bundle,
+)
+from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
+from nervstack.schemas import ScanReport, StrictSchema
 from nervstack.storage.lakehouse import FinOpsLakehouse
 
 _DASHBOARD_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 app = FastAPI(
     title="NervStack API",
-    description="FinOps telemetry lakehouse, hybrid ML workload detector, and Terraform patch API.",
+    description="FinOps telemetry, workload analysis and Terraform proposal previews.",
     version=__version__,
 )
 
-# In-memory cache of ScanReport objects by scan_id for patch preview/apply & PR bundle export
+# In-memory cache of ScanReport objects by scan_id for proposal previews and bundle exports
 _REPORT_CACHE: dict[str, ScanReport] = {}
 
 
@@ -38,7 +43,15 @@ async def aws_scan_error(
     return JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
-class ScanRequest(BaseModel):
+@app.exception_handler(TerraformPreviewError)
+@app.exception_handler(ExportError)
+async def proposal_error(
+    request: Request, exc: TerraformPreviewError | ExportError
+) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+class ScanRequest(StrictSchema):
     """Request body for triggering a NervStack scan."""
 
     demo: bool = True
@@ -49,14 +62,13 @@ class ScanRequest(BaseModel):
     output_dir: str | None = None
 
 
-class PatchApplyRequest(BaseModel):
-    """Request body for applying or exporting Terraform patches."""
+class PatchPreviewRequest(StrictSchema):
+    """Preview Terraform proposals and optionally export a local review bundle."""
 
     scan_id: str | None = None
     demo: bool = True
     tf_dir: Path | None = None
     data_dir: str | None = None
-    apply: bool = False
     output_dir: str | None = None
 
 
@@ -77,7 +89,13 @@ def dashboard() -> HTMLResponse:
     )
 
 
-@app.post("/api/scans")
+def _require_body_options(request: Request) -> None:
+    """Keep unsupported options from bypassing body validation via the query string."""
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="Supply scan or preview options in JSON only.")
+
+
+@app.post("/api/scans", dependencies=[Depends(_require_body_options)])
 async def create_scan(req: ScanRequest) -> dict[str, Any]:
     """Execute a scan, persist to DuckDB + Parquet lakehouse, and return scan results."""
     regions_csv = ",".join(req.regions) if req.regions else None
@@ -91,12 +109,8 @@ async def create_scan(req: ScanRequest) -> dict[str, Any]:
         data_dir=data_path,
     )
     report, _ = await _execute_scan(settings=settings, tf_dir=tf_path)
+    _preview_report(report, tf_path, req.output_dir)
     _REPORT_CACHE[report.scan_id] = report
-
-    engine = TerraformPatchEngine(tf_path)
-    patched_files = engine.preview_patched_files(report.patches) if report.patches else {}
-    if req.output_dir:
-        _write_pr_bundle(Path(req.output_dir), report, report.patches, patched_files)
 
     with FinOpsLakehouse(settings=settings) as lake:
         by_service = lake.get_waste_summary_by_service(scan_id=report.scan_id)
@@ -157,39 +171,26 @@ def get_scan_detail(
     }
 
 
-@app.post("/api/patches/apply")
-async def apply_patches(req: PatchApplyRequest) -> dict[str, Any]:
-    """Generate, AST-validate, optionally apply Terraform patches, and export PR bundle."""
+def _preview_report(report: ScanReport, tf_path: Path, output_dir: str | None) -> None:
+    rendered = TerraformPatchEngine(tf_path).preview_patched_files(report.patches)
+    if output_dir:
+        _write_pr_bundle(Path(output_dir), report, report.patches, rendered)
+
+
+@app.post("/api/patches/preview", dependencies=[Depends(_require_body_options)])
+async def preview_patches(req: PatchPreviewRequest) -> dict[str, Any]:
+    """Preview proposals in memory. A missing or uncached scan ID starts a new scan."""
     tf_path = _terraform_dir(req.tf_dir, req.demo)
-    if req.apply and tf_path.resolve() == SAMPLE_INFRA:
-        raise HTTPException(status_code=422, detail="Specify tf_dir with a writable fixture copy")
-    data_path = Path(req.data_dir) if req.data_dir else None
-    settings = _build_settings(demo=req.demo, data_dir=data_path)
-
-    if req.scan_id and req.scan_id in _REPORT_CACHE:
-        report = _REPORT_CACHE[req.scan_id]
-    else:
+    report = _REPORT_CACHE.get(req.scan_id) if req.scan_id else None
+    if report is None:
+        data_path = Path(req.data_dir) if req.data_dir else None
+        settings = _build_settings(demo=req.demo, data_dir=data_path)
         report, _ = await _execute_scan(settings=settings, tf_dir=tf_path)
-        _REPORT_CACHE[report.scan_id] = report
 
-    engine = TerraformPatchEngine(tf_path)
-    patches: list[TerraformPatch] = list(report.patches)
-    patched_files = engine.preview_patched_files(patches) if patches else {}
-
-    if req.output_dir:
-        _write_pr_bundle(Path(req.output_dir), report, patches, patched_files)
-
-    applied_files: list[str] = []
-    if req.apply and patched_files:
-        for rel_file, content in patched_files.items():
-            target = engine.resolve_patch_file(rel_file)
-            target.write_text(content, encoding="utf-8")
-            applied_files.append(str(target))
-
+    _preview_report(report, tf_path, req.output_dir)
+    _REPORT_CACHE[report.scan_id] = report
     return {
         "scan_id": report.scan_id,
-        "patch_count": len(patches),
-        "applied": req.apply,
-        "applied_files": applied_files,
-        "patches": [p.model_dump(mode="json") for p in patches],
+        "patch_count": len(report.patches),
+        "patches": [p.model_dump(mode="json") for p in report.patches],
     }

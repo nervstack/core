@@ -237,7 +237,7 @@ class WorkloadDetector:
                     f"Periodic batch workload detected (max CPU {feat.max_val:.1f}%, "
                     f"burst ratio {feat.burst_ratio_p99_mean:.1f}x, weekly autocorr "
                     f"{feat.weekly_autocorr:.2f}, 7d forecast peak {feat.forecast_peak_7d:.1f}%). "
-                    "Destructive termination blocked; apply Instance Scheduler stop/start."
+                    "Termination blocked. Review a stop/start schedule."
                 ),
             )
 
@@ -262,7 +262,7 @@ class WorkloadDetector:
                 rationale=(
                     f"Sustained zombie idle state (mean CPU {feat.mean:.2f}%, p95 "
                     f"{feat.p95:.2f}%, idle streak {feat.idle_streak_hours}h, weekly autocorr "
-                    f"{feat.weekly_autocorr:.2f}). Safe to terminate."
+                    f"{feat.weekly_autocorr:.2f}). Review termination risks with the owner."
                 ),
             )
 
@@ -314,7 +314,7 @@ class WorkloadDetector:
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Zero DatabaseConnections recorded across {feat.idle_streak_hours}h "
-                    "lookback window. Take final snapshot and delete idle DB instance."
+                    "lookback window. Review retention and recovery before considering deletion."
                 ),
             )
 
@@ -362,7 +362,7 @@ class WorkloadDetector:
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Zero BytesOutToDestination across {feat.idle_streak_hours}h. "
-                    "Delete unused NAT Gateway and release its Elastic IP."
+                    "Review gateway dependencies and Elastic IP usage before removal."
                 ),
             )
 

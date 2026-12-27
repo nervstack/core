@@ -58,6 +58,12 @@ The temporary directory keeps local DuckDB and Parquet data under `data/nervstac
 The report shows service totals, ranked findings and scan trends. Review
 `bundle/patches.json` and `bundle/remediation.patch` as text only.
 
+`nervstack patch --demo` runs a scan and displays unified diffs. Use
+`--tf-dir` to read a synthetic workspace and `--output-dir` to export a
+review bundle. NervStack never rewrites Terraform source or runs Terraform.
+The CLI no longer accepts `--apply`. API clients should use
+`POST /api/patches/preview` and omit the old `apply` field.
+
 ### Example from the synthetic demo
 
 One two-region Moto run with 14 days of hourly signals returned **10 findings

@@ -55,7 +55,7 @@ class WorkloadPattern(StrEnum):
 
 
 class ActionType(StrEnum):
-    """Remediation recommendations mapped to Terraform HCL mutations."""
+    """Remediation recommendations for human review."""
 
     TERMINATE = "terminate"
     DELETE = "delete"
@@ -158,7 +158,7 @@ class MLVerdict(StrictSchema):
 
 
 class TerraformPatch(StrictSchema):
-    """Verified IaC modification mapped to an exact .tf file span."""
+    """Proposed HCL change for a source span, with estimated savings and recovery guidance."""
 
     finding_id: str = Field(min_length=1)
     target_file: str = Field(min_length=1)

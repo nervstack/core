@@ -96,11 +96,11 @@
         <div class="value" id="kpi-spend">$0.00</div>
       </div>
       <div class="card">
-        <div class="label">Recoverable Savings / Mo</div>
+        <div class="label">Estimated Savings / Mo</div>
         <div class="value green" id="kpi-savings">$0.00</div>
       </div>
       <div class="card">
-        <div class="label">AST Terraform Patches</div>
+        <div class="label">Terraform Proposals</div>
         <div class="value" id="kpi-patches">0</div>
       </div>
       <div class="card">
@@ -127,7 +127,7 @@
       </div>
 
       <div class="card">
-        <h2>Terraform HCL Patches (Unified Diff)</h2>
+        <h2>Terraform Previews (Unified Diff)</h2>
         <div id="patch-list"></div>
         <pre id="diff-viewer">Select a Terraform patch to inspect its unified diff.</pre>
       </div>
@@ -204,19 +204,32 @@
     }
 
     async function exportBundle() {
-      document.getElementById("status-text").textContent = "Exporting PR bundle...";
-      const res = await fetch("/api/patches/apply", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scan_id: currentScanId,
-          demo: true,
-          apply: false,
-          output_dir: "nervstack_pr_dry_run_bundle",
-        }),
-      });
-      const data = await res.json();
-      document.getElementById("status-text").textContent = `Exported ${data.patch_count} patches to nervstack_pr_dry_run_bundle/`;
+      const status = document.getElementById("status-text");
+      if (!currentScanId) {
+        status.textContent = "Complete a scan before exporting a bundle.";
+        return;
+      }
+      status.textContent = "Exporting review bundle...";
+      try {
+        const res = await fetch("/api/patches/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scan_id: currentScanId,
+            demo: true,
+            output_dir: "nervstack_pr_dry_run_bundle",
+          }),
+        });
+        if (!res.ok) {
+          status.textContent = `Bundle export failed (HTTP ${res.status}). Check the workspace and output directory.`;
+          return;
+        }
+        const data = await res.json();
+        if (!Number.isInteger(data.patch_count)) throw new Error("Invalid preview response");
+        status.textContent = `Exported ${data.patch_count} proposals to nervstack_pr_dry_run_bundle/`;
+      } catch {
+        status.textContent = "Bundle export failed. Check the local API connection and response.";
+      }
     }
 
     runScan(true);

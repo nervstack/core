@@ -93,6 +93,7 @@ ruff check .
 ruff format --check .
 python -m pytest -q
 nervstack --help
+nervstack patch --help
 nervstack doctor --demo --json
 nervstack policy-check --json
 python -m build
@@ -117,6 +118,7 @@ python -m venv "$work/runtime"
   nervstack doctor --demo --json
   nervstack scan --demo --output-dir bundle
   nervstack report --json
+  nervstack patch --demo
   python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
 )
 ```
@@ -126,8 +128,18 @@ The console has no version command. The default two-region example seeds
 Timestamps, scan IDs and Moto-generated identifiers vary. The default scan
 should report ten resources and eight local previews. A passing HCL parse
 does not validate ownership, dependencies or safety. Never deploy the sample
-or generated bundle. The packaged example is for preview. Local file edits
-require a separate writable workspace specified with `--tf-dir` or API `tf_dir`.
+or generated bundle. Verify that the packaged example and any synthetic
+`--tf-dir` fixture remain byte-for-byte unchanged.
+
+### Preview client migration
+
+Remove `--apply` from CLI calls. Use `POST /api/patches/preview` in place of
+`POST /api/patches/apply` (now 404). Send options in the JSON body, for
+example `{"demo": true, "output_dir": "bundle"}`. Scan and preview POSTs
+reject query options and unknown fields with 422, including `apply` even
+when false. The preview response contains `scan_id`, `patch_count` and
+`patches`. Include a cached `scan_id` and the original `tf_dir` if used
+to preview again without another scan.
 
 ## Private API and Docker
 

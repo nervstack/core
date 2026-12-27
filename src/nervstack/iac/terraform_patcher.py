@@ -1,9 +1,10 @@
-"""AST-validated Terraform HCL patch generator and unified diff synthesizer."""
+"""Terraform proposal rendering, HCL syntax checks and unified diffs."""
 
 from __future__ import annotations
 
 import difflib
 import logging
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import hcl2
+from lark.exceptions import UnexpectedInput
 
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.schemas import (
@@ -88,8 +90,31 @@ class IndexedTerraformBlock:
         return f"{self.tf_type}.{self.tf_name}"
 
 
+class TerraformPreviewError(ValueError):
+    """A workspace or syntax error safe to report without revealing source text."""
+
+
+def _read_source(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise TerraformPreviewError(
+            "Cannot read Terraform source. Check file permissions and UTF-8 encoding."
+        ) from exc
+
+
+def _check_syntax(source: str) -> None:
+    try:
+        hcl2.loads(source)
+    except Exception as exc:
+        # Parser exceptions can include source lines and literals.
+        raise TerraformPreviewError(
+            "Cannot validate proposed HCL syntax. Review the workspace."
+        ) from exc
+
+
 class TerraformPatchEngine:
-    """Maps MLVerdict decisions to AST-validated Terraform HCL patches."""
+    """Maps recommendations to in-memory Terraform proposals with HCL syntax checks."""
 
     def __init__(self, tf_dir: Path | str = SAMPLE_INFRA) -> None:
         self.tf_dir = Path(tf_dir)
@@ -107,16 +132,30 @@ class TerraformPatchEngine:
         if not self.tf_dir.exists():
             return []
 
+        def fail_walk(error: OSError) -> None:
+            raise TerraformPreviewError("Cannot read the Terraform workspace directory.") from error
+
+        # Unlike rglob, report unreadable directories instead of silently omitting files.
+        files = (
+            Path(root) / name
+            for root, _, names in os.walk(self.tf_dir, onerror=fail_walk)
+            for name in names
+            if name.endswith(".tf")
+        )
         indexed: list[IndexedTerraformBlock] = []
-        for tf_file in sorted(self.tf_dir.rglob("*.tf")):
+        skipped_invalid = False
+        for tf_file in sorted(files):
             if not self._in_workspace(tf_file):
                 continue
-            source = tf_file.read_text(encoding="utf-8")
+            source = _read_source(tf_file)
             try:
                 parsed = hcl2.loads(source)
-            except Exception as exc:
-                logging.getLogger(__name__).warning("Skipping invalid HCL file: %s", exc)
+            except UnexpectedInput:
+                logging.getLogger(__name__).warning("Skipping file with invalid HCL syntax.")
+                skipped_invalid = True
                 continue
+            except Exception as exc:
+                raise TerraformPreviewError("Cannot parse Terraform source for preview.") from exc
             ast_lookup = self._build_ast_lookup(parsed)
             spans = self._extract_block_spans(source)
 
@@ -138,6 +177,8 @@ class TerraformPatchEngine:
                         attributes=attrs,
                     )
                 )
+        if skipped_invalid and not indexed:
+            raise TerraformPreviewError("No resources could be indexed. Check HCL syntax.")
         return indexed
 
     def generate_patches(
@@ -145,7 +186,7 @@ class TerraformPatchEngine:
         findings: Sequence[ResourceFinding],
         verdicts: Sequence[MLVerdict],
     ) -> list[TerraformPatch]:
-        """Generate verified TerraformPatch objects for actionable verdicts matching .tf blocks."""
+        """Generate Terraform proposals for actionable verdicts matching .tf blocks."""
         blocks = self.index_workspace()
         if not blocks:
             return []
@@ -171,15 +212,20 @@ class TerraformPatchEngine:
         return patches
 
     def preview_patched_files(self, patches: Sequence[TerraformPatch]) -> dict[str, str]:
-        """Apply a list of patches in memory and validate every resulting .tf file via hcl2."""
+        """Render patches in memory and check each resulting file for HCL syntax."""
         by_file: dict[str, list[TerraformPatch]] = {}
         for patch in patches:
             by_file.setdefault(patch.target_file, []).append(patch)
 
         rendered: dict[str, str] = {}
         for rel_file, file_patches in by_file.items():
-            target_path = self.resolve_patch_file(rel_file)
-            lines = target_path.read_text(encoding="utf-8").splitlines(keepends=True)
+            try:
+                target_path = self.resolve_patch_file(rel_file)
+            except OSError as exc:
+                raise TerraformPreviewError(
+                    "Cannot locate Terraform source. Check the selected workspace."
+                ) from exc
+            lines = _read_source(target_path).splitlines(keepends=True)
 
             # Apply bottom-up so earlier line spans remain valid
             for patch in sorted(file_patches, key=lambda p: p.start_line, reverse=True):
@@ -189,8 +235,7 @@ class TerraformPatchEngine:
                 lines[patch.start_line - 1 : patch.end_line] = [replacement]
 
             new_source = "".join(lines)
-            # Round-trip AST validation: raises exception if HCL syntax is invalid
-            hcl2.loads(new_source)
+            _check_syntax(new_source)
             rendered[rel_file] = new_source
 
         return rendered
@@ -253,39 +298,32 @@ class TerraformPatchEngine:
                 else RiskLevel.MEDIUM
             )
             rollback_steps = [
-                f"git checkout -- {block.relative_path}",
-                f"terraform plan -target={block.address}",
-                "Restore from automated EBS/RDS snapshot and run terraform import if destroyed.",
+                "Review dependencies, retention rules and tested backups with the resource owner.",
+                "Recovery may be impossible. Reverting source cannot restore deleted resources.",
             ]
         elif action == ActionType.SCHEDULE_STOP:
             proposed_hcl = self._render_schedule_stop_block(block, verdict)
             risk = RiskLevel.LOW
             rollback_steps = [
-                f"git checkout -- {block.relative_path}",
-                f"terraform apply -target=aws_cloudwatch_event_rule.{block.tf_name}_stop",
+                "Review prior schedules and workload availability with the service owner.",
             ]
         elif action == ActionType.RIGHTSIZE:
             proposed_hcl = self._render_rightsize_block(block, finding)
             risk = RiskLevel.MEDIUM
-            tier = finding.instance_type_or_tier or "original tier"
             rollback_steps = [
-                f"Revert instance tier in {block.relative_path} back to '{tier}'.",
-                f"terraform apply -target={block.address}",
+                "Review prior capacity, tier availability and downtime with the service owner.",
             ]
         elif action == ActionType.ABORT_MULTIPART:
             proposed_hcl = self._render_s3_lifecycle_block(block)
             risk = RiskLevel.LOW
-            lifecycle_addr = f"aws_s3_bucket_lifecycle_configuration.{block.tf_name}_abort_mpu"
             rollback_steps = [
-                f"git checkout -- {block.relative_path}",
-                f"terraform apply -target={lifecycle_addr}",
+                "Review prior lifecycle rules and whether interrupted uploads can be restarted.",
             ]
         elif action == ActionType.UPGRADE_GP3:
             proposed_hcl = re.sub(r'(\btype\s*=\s*)"gp2"', r'\g<1>"gp3"', block.raw_hcl, count=1)
             risk = RiskLevel.LOW
             rollback_steps = [
-                f"git checkout -- {block.relative_path}",
-                f"terraform apply -target={block.address}",
+                "Review volume compatibility, performance requirements and backup availability.",
             ]
         elif action == ActionType.ADD_VPC_ENDPOINT:
             vpc = f"{block.address}.vpc_id"
@@ -300,17 +338,15 @@ class TerraformPatchEngine:
                 f'  vpc_endpoint_type = "Gateway"\n}}'
             )
             risk = RiskLevel.LOW
-            ep = f"aws_vpc_endpoint.{block.tf_name}_s3_gateway"
             rollback_steps = [
-                f"git checkout -- {block.relative_path}",
-                f"terraform destroy -target={ep}",
+                "Review prior routes, endpoint policies and fallback connectivity with the owner.",
             ]
 
         if proposed_hcl is None or proposed_hcl.strip() == block.raw_hcl.strip():
             return None
 
         # Validate standalone snippet + full file round-trip with python-hcl2
-        hcl2.loads(proposed_hcl)
+        _check_syntax(proposed_hcl)
 
         diff_lines = list(
             difflib.unified_diff(

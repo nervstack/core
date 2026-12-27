@@ -1,8 +1,7 @@
 # Development preview limitations
 
-Use isolated synthetic environments. Even a high confidence score or a
-message saying “safe to terminate” provides no authorization to change
-infrastructure. IDs refer to the [roadmap](roadmap.md).
+Use isolated synthetic environments. A high confidence score never authorizes
+infrastructure changes. IDs refer to the [roadmap](roadmap.md).
 
 ## Evidence and recovery
 
@@ -32,10 +31,17 @@ infrastructure. IDs refer to the [roadmap](roadmap.md).
   remain unverified. The CLI can contact AWS without `--demo`.
 - **Terraform.** Literal identifiers and names can be ambiguous. Matching
   does not establish account, region, state, module or instance identity.
-  Generated removal blocks can specify `destroy = true`. Successful HCL
-  parsing leaves provider behavior, plan effects and evidence freshness
-  unchecked. Local file writes exist in the CLI and API. Never deploy a
-  generated bundle. CR-004.
+  Indexing can skip malformed files. Cached proposals can become stale.
+  HCL checks cover syntax only. Provider behavior, plan effects and recovery
+  feasibility remain unverified. Removal proposals can specify `destroy = true`.
+  `rollback_steps` offers review guidance. Reverting text cannot restore
+  deleted resources. Never deploy a generated bundle.
+- **Exports.** Bundle and SQL exports reject Terraform file extensions,
+  symbolic links and hard-linked files at the destination. All bundle members
+  are checked before writing. Existing regular files can be replaced, and
+  an I/O failure during replacement can leave a mixed bundle. Use separate,
+  trusted directories. Parent paths, concurrent filesystem changes and
+  storage paths are outside these checks. CR-005.
 - **API and storage.** Unauthenticated callers can choose workspace, data
   and export paths, request scans and write files accessible to the process.
   Reports can contain resource names, tags and configuration. Restrict

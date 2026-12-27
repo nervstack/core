@@ -182,14 +182,17 @@ resource ID alone, so equal IDs in different regions can collide.
 `iac/terraform_patcher.py` indexes local resource blocks using python-hcl2
 and source spans. It filters by type, checks identifier or bucket literals,
 then tries the Name tag. A claimed address is skipped on subsequent matches.
-The engine renders proposed HCL and checks parsing. A finding can have no
-matching patch. The optional review bundle contains diffs, JSON and Markdown.
+The engine checks the syntax of each proposal and renders changes together
+in memory, working from the bottom of each file. It never rewrites source or
+runs Terraform. A finding can have no matching patch. The optional review
+bundle contains `patches.json`, `remediation.patch` and `PR_SUMMARY.md`.
 
 `storage/lakehouse.py` ingests scan metadata, findings, metrics, verdicts
 and patches into DuckDB via PyArrow and exports findings and metrics to
 Parquet. CLI reports query DuckDB for service totals, ranked findings and
-trends. FastAPI also caches reports in memory for patch requests. A cache
-miss on the apply endpoint can trigger a new scan.
+trends. FastAPI caches reports in memory. `POST /api/patches/preview`
+renders cached proposals against the selected workspace. An absent or
+uncached scan ID starts a new scan. A scan can persist before export fails.
 
 The bundled `dashboard/index.html` calls FastAPI and starts a demo on load.
 Local storage avoids a hosted service, but synchronous analysis and file I/O
