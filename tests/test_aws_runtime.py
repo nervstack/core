@@ -6,6 +6,7 @@ import ast
 import asyncio
 import json
 import os
+import secrets
 from pathlib import Path
 from threading import Barrier, Lock
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from nervstack import aws_runtime
-from nervstack.api.server import app as api
+from nervstack.api.server import create_app
 from nervstack.aws_runtime import (
     READ_ONLY_OPERATIONS,
     AWSExecutionPool,
@@ -336,15 +337,21 @@ def test_cli_and_api_stop_on_policy_errors(tmp_path: Path, monkeypatch: pytest.M
     assert "private-resource" not in result.output
     assert dict(os.environ) == before
 
-    body = {"demo": True, "data_dir": str(tmp_path)}
-    with TestClient(api) as client:
+    monkeypatch.chdir(tmp_path)
+    body = {"demo": True}
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("NERVSTACK_API_TOKEN", token)
+    monkeypatch.setenv("NERVSTACK_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(
+        create_app(), base_url="http://127.0.0.1:8000", headers={"Authorization": f"Bearer {token}"}
+    ) as client:
         response = client.post("/api/scans", json=body)
         assert response.status_code == 403
         assert response.json() == {"detail": message}
         with aws_runtime.exclusive_aws_access():
             response = client.post("/api/scans", json=body)
             assert response.status_code == 409
-    assert not (tmp_path / "nervstack.duckdb").exists()
+    assert not list(tmp_path.rglob("*.duckdb"))
 
 
 def test_sdk_construction_stays_in_runtime_and_fixture_seeder() -> None:

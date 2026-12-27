@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from nervstack.paths import regular_file
 
 
 class Settings(BaseSettings):
@@ -15,10 +17,23 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="NERVSTACK_",
-        env_file=".env",
+        hide_input_in_errors=True,
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def __init__(self, **values: Any) -> None:
+        if "_env_file" not in values:
+            values["_env_file"] = regular_file(Path(".env"))
+        super().__init__(**values)
+
+    @model_validator(mode="after")
+    def storage_defaults(self) -> Self:
+        if "duckdb_path" not in self.model_fields_set:
+            self.duckdb_path = self.data_dir / "nervstack.duckdb"
+        if "parquet_dir" not in self.model_fields_set:
+            self.parquet_dir = self.data_dir / "lake"
+        return self
 
     # --- Execution & AWS Concurrency ---
     demo_mode: bool = False

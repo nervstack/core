@@ -18,7 +18,7 @@ from nervstack.aws_runtime import (
     exclusive_aws_access,
 )
 from nervstack.config import Settings
-from nervstack.demo import seed_moto
+from nervstack.demo import SAMPLE_INFRA, seed_moto
 from nervstack.scanners import ec2_ebs, network_s3
 from nervstack.scanners.base import AsyncScanRunner
 from nervstack.schemas import ResourceFinding, ResourceType
@@ -93,7 +93,7 @@ async def test_demo_joins_siblings_before_restoring_aws(
     monkeypatch.setattr(cli.EC2EBSScanner, "scan_all_regions", inventory)
     monkeypatch.setattr(cli.RDSScanner, "scan_all_regions", run_worker)
     monkeypatch.setattr(AsyncScanRunner, "run_blocking", run)
-    scan = asyncio.create_task(cli._execute_scan(settings, tmp_path))
+    scan = asyncio.create_task(cli._execute_scan(settings, SAMPLE_INFRA))
     cleanup = asyncio.create_task(cleaning.wait())
     try:
         async with asyncio.timeout(5):

@@ -12,5 +12,5 @@ RUN python -m pip install --no-cache-dir . \
 
 USER nervstack
 WORKDIR /home/nervstack
-# Development only. Keep unauthenticated filesystem writes on container loopback.
-CMD ["uvicorn", "nervstack.api.server:app", "--host", "127.0.0.1", "--port", "8000"]
+# Provide NERVSTACK_API_TOKEN at runtime. Keep the container network private.
+CMD ["nervstack", "serve"]

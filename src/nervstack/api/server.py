@@ -1,121 +1,176 @@
-"""FastAPI backend for NervStack."""
+"""Single-operator FastAPI backend for NervStack."""
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import Field
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import ConfigDict, Field, SecretStr, field_validator
+from pydantic_settings import SettingsError
 
 from nervstack import __version__
+from nervstack.api.access import LocalAccess, valid_token
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
-from nervstack.cli import (
-    ExportError,
-    _build_settings,
-    _execute_scan,
-    _terraform_dir,
-    _write_pr_bundle,
-)
+from nervstack.cli import ExportError, _execute_scan, _export_directory, _write_pr_bundle
+from nervstack.config import Settings
+from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
+from nervstack.paths import PathError, directory, separate
 from nervstack.schemas import ScanReport, StrictSchema
-from nervstack.storage.lakehouse import FinOpsLakehouse
+from nervstack.storage.lakehouse import FinOpsLakehouse, validate_storage
 
-_DASHBOARD_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
-
-app = FastAPI(
-    title="NervStack API",
-    description="FinOps telemetry, workload analysis and Terraform proposal previews.",
-    version=__version__,
-)
-
-# In-memory cache of ScanReport objects by scan_id for proposal previews and bundle exports
-_REPORT_CACHE: dict[str, ScanReport] = {}
+_DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard"
+_CACHE_LIMIT = 16
+_operation_lock = Lock()
 
 
-@app.exception_handler(AWSReadOnlyViolation)
-@app.exception_handler(AWSScanInProgress)
-async def aws_scan_error(
-    request: Request, exc: AWSReadOnlyViolation | AWSScanInProgress
-) -> JSONResponse:
-    status = 403 if isinstance(exc, AWSReadOnlyViolation) else 409
-    return JSONResponse(status_code=status, content={"detail": str(exc)})
+class APISettings(Settings):
+    api_token: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    api_allow_live: bool = False
+    tf_dir: Path | None = None
+    export_dir: Path = Path("nervstack_pr_dry_run_bundle")
 
 
-@app.exception_handler(TerraformPreviewError)
-@app.exception_handler(ExportError)
-async def proposal_error(
-    request: Request, exc: TerraformPreviewError | ExportError
-) -> JSONResponse:
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+@dataclass
+class LocalAPI:
+    workspace: Path
+    export: Path
+    workspace_id: tuple[int, int]
+    storage: dict[bool, Settings]
+    reports: dict[tuple[bool, str], ScanReport] = field(default_factory=dict)
+
+    @classmethod
+    def configure(cls, config: APISettings) -> LocalAPI:
+        workspace = directory(config.tf_dir or SAMPLE_INFRA, required=True)
+        if config.api_allow_live and workspace == SAMPLE_INFRA:
+            raise PathError("Live access requires an explicit workspace.")
+        export = _export_directory(config.export_dir)
+        # Only pass scan settings downstream. Keep credentials out of reports and workers.
+        base = Settings(_env_file=None, **config.model_dump(include=set(Settings.model_fields)))
+        root, db, lake = validate_storage(base)
+        separate(workspace, root)
+        separate(workspace, export)
+        separate(root, export)
+        info = workspace.stat()
+        identity = (info.st_dev, info.st_ino)
+        key = hashlib.sha256(f"{workspace}:{identity}".encode()).hexdigest()[:32]
+        storage = {}
+        for demo in [True, False] if config.api_allow_live else [True]:
+            data = root / ("demo" if demo else "live") / key
+            settings = base.model_copy(
+                update={
+                    "demo_mode": demo,
+                    "data_dir": data,
+                    "duckdb_path": data / db.relative_to(root),
+                    "parquet_dir": data / lake.relative_to(root),
+                }
+            )
+            validate_storage(settings)
+            storage[demo] = settings
+        return cls(workspace, export, identity, storage)
+
+    def settings(self, demo: bool) -> Settings:
+        if demo not in self.storage:
+            raise HTTPException(403, "Live API scans are disabled.")
+        info = directory(self.workspace, required=True).stat()
+        if (info.st_dev, info.st_ino) != self.workspace_id:
+            raise PathError("Workspace changed. Restart the local server.")
+        return self.storage[demo]
+
+    def remember(self, demo: bool, report: ScanReport) -> None:
+        self.reports[demo, report.scan_id] = report
+        if len(self.reports) > _CACHE_LIMIT:
+            del self.reports[next(iter(self.reports))]
+
+
+async def _exclusive(request: Request) -> AsyncIterator[LocalAPI]:
+    """Guard the entire operation including storage, cache and export after AWS cleanup."""
+    if not _operation_lock.acquire(blocking=False):
+        raise HTTPException(409, "Another local operation is in progress.")
+    try:
+        yield request.app.state.local
+    finally:
+        _operation_lock.release()
+
+
+Local = Annotated[LocalAPI, Depends(_exclusive)]
+ScanID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")]
+Region = Annotated[str, Field(pattern=r"^[a-z]{2}(-[a-z0-9]+)+-[0-9]+$", max_length=32)]
+router = APIRouter()
 
 
 class ScanRequest(StrictSchema):
-    """Request body for triggering a NervStack scan."""
-
+    model_config = ConfigDict(strict=True)
     demo: bool = True
-    regions: list[str] | None = None
+    regions: list[Region] | None = Field(default=None, min_length=1, max_length=32)
     lookback_days: int = Field(default=14, ge=7, le=90)
-    tf_dir: Path | None = None
-    data_dir: str | None = None
-    output_dir: str | None = None
+    export: bool = False
+
+    @field_validator("regions")
+    @classmethod
+    def distinct_regions(cls, regions: list[str] | None) -> list[str] | None:
+        if regions and len(set(regions)) != len(regions):
+            raise ValueError("Duplicate region.")
+        return regions
 
 
 class PatchPreviewRequest(StrictSchema):
-    """Preview Terraform proposals and optionally export a local review bundle."""
-
-    scan_id: str | None = None
+    model_config = ConfigDict(strict=True)
+    scan_id: ScanID
     demo: bool = True
-    tf_dir: Path | None = None
-    data_dir: str | None = None
-    output_dir: str | None = None
+    export: bool = False
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    """Health check endpoint."""
-    return {"status": "ok", "service": "nervstack", "vendor": "InfraNerv"}
+@router.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "nervstack"}
 
 
-@app.get("/", response_class=HTMLResponse)
+@router.get("/", response_class=HTMLResponse)
 def dashboard() -> HTMLResponse:
-    """Serve the interactive NervStack FinOps & Terraform patch dashboard."""
-    if _DASHBOARD_PATH.exists():
-        return HTMLResponse(content=_DASHBOARD_PATH.read_text(encoding="utf-8"))
-    return HTMLResponse(
-        content="<h1>NervStack</h1><p>Dashboard asset missing.</p>",
-        status_code=200,
+    return HTMLResponse((_DASHBOARD / "index.html").read_text(encoding="utf-8"))
+
+
+@router.get("/dashboard.js")
+def script() -> Response:
+    return Response((_DASHBOARD / "dashboard.js").read_bytes(), media_type="text/javascript")
+
+
+@router.get("/dashboard.css")
+def stylesheet() -> Response:
+    return Response((_DASHBOARD / "dashboard.css").read_bytes(), media_type="text/css")
+
+
+def _preview_report(local: LocalAPI, report: ScanReport, export: bool) -> None:
+    rendered = TerraformPatchEngine(local.workspace).preview_patched_files(report.patches)
+    if export:
+        _write_pr_bundle(local.export, report, report.patches, rendered)
+
+
+@router.post("/api/scans")
+async def create_scan(req: ScanRequest, local: Local) -> dict[str, Any]:
+    base = local.settings(req.demo)
+    if req.export:
+        _export_directory(local.export)
+    settings = base.model_copy(
+        update={
+            "aws_regions": req.regions or base.aws_regions,
+            "lookback_days": req.lookback_days,
+        }
     )
-
-
-def _require_body_options(request: Request) -> None:
-    """Keep unsupported options from bypassing body validation via the query string."""
-    if request.query_params:
-        raise HTTPException(status_code=422, detail="Supply scan or preview options in JSON only.")
-
-
-@app.post("/api/scans", dependencies=[Depends(_require_body_options)])
-async def create_scan(req: ScanRequest) -> dict[str, Any]:
-    """Execute a scan, persist to DuckDB + Parquet lakehouse, and return scan results."""
-    regions_csv = ",".join(req.regions) if req.regions else None
-    data_path = Path(req.data_dir) if req.data_dir else None
-    tf_path = _terraform_dir(req.tf_dir, req.demo)
-
-    settings = _build_settings(
-        demo=req.demo,
-        regions=regions_csv,
-        lookback_days=req.lookback_days,
-        data_dir=data_path,
-    )
-    report, _ = await _execute_scan(settings=settings, tf_dir=tf_path)
-    _preview_report(report, tf_path, req.output_dir)
-    _REPORT_CACHE[report.scan_id] = report
-
+    report, _ = await _execute_scan(settings=settings, tf_dir=local.workspace)
+    _preview_report(local, report, req.export)
     with FinOpsLakehouse(settings=settings) as lake:
         by_service = lake.get_waste_summary_by_service(scan_id=report.scan_id)
         offenders = lake.get_top_offenders(scan_id=report.scan_id, limit=50)
-
+    local.remember(req.demo, report)
     return {
         "scan_id": report.scan_id,
         "account_mode": report.account_mode,
@@ -128,69 +183,92 @@ async def create_scan(req: ScanRequest) -> dict[str, Any]:
     }
 
 
-@app.get("/api/scans")
-def list_scans(
+@router.get("/api/scans")
+async def list_scans(
+    local: Local,
     limit: int = Query(default=20, ge=1, le=100),
-    data_dir: str | None = Query(default=None),
+    demo: Literal["true", "false"] = "true",
 ) -> dict[str, Any]:
-    """Return historical scan trend rows from DuckDB."""
-    settings = _build_settings(data_dir=Path(data_dir) if data_dir else None)
-    with FinOpsLakehouse(settings=settings) as lake:
-        scans = lake.get_scan_trend(limit=limit)
-    return {"scans": scans}
+    with FinOpsLakehouse(settings=local.settings(demo == "true")) as lake:
+        mode = "demo" if demo == "true" else "live"
+        return {"scans": lake.get_scan_trend(limit=limit, account_mode=mode)}
 
 
-@app.get("/api/scans/{scan_id}")
-def get_scan_detail(
-    scan_id: str,
+@router.get("/api/scans/{scan_id}")
+async def get_scan_detail(
+    scan_id: ScanID,
+    local: Local,
     limit: int = Query(default=50, ge=1, le=200),
-    data_dir: str | None = Query(default=None),
+    demo: Literal["true", "false"] = "true",
 ) -> dict[str, Any]:
-    """Return service summary, offenders, and Terraform patches for a specific scan."""
-    settings = _build_settings(data_dir=Path(data_dir) if data_dir else None)
-    with FinOpsLakehouse(settings=settings) as lake:
-        by_service = lake.get_waste_summary_by_service(scan_id=scan_id)
-        offenders = lake.get_top_offenders(scan_id=scan_id, limit=limit)
-        stored_patches = lake.get_patches_for_scan(scan_id=scan_id)
-
-    if not by_service and not offenders and scan_id not in _REPORT_CACHE:
-        raise HTTPException(status_code=404, detail=f"Scan '{scan_id}' not found.")
-
-    cached = _REPORT_CACHE.get(scan_id)
-    patches_payload: list[dict[str, Any]]
-    if cached is not None:
-        patches_payload = [p.model_dump(mode="json") for p in cached.patches]
-    else:
-        patches_payload = stored_patches
-
-    return {
-        "scan_id": scan_id,
-        "waste_by_service": by_service,
-        "offenders": offenders,
-        "patches": patches_payload,
-    }
+    with FinOpsLakehouse(settings=local.settings(demo == "true")) as lake:
+        if not lake.has_scan(scan_id):
+            raise HTTPException(404, "Scan not found.")
+        return {
+            "scan_id": scan_id,
+            "waste_by_service": lake.get_waste_summary_by_service(scan_id),
+            "offenders": lake.get_top_offenders(scan_id, limit),
+            "patches": lake.get_patches_for_scan(scan_id),
+        }
 
 
-def _preview_report(report: ScanReport, tf_path: Path, output_dir: str | None) -> None:
-    rendered = TerraformPatchEngine(tf_path).preview_patched_files(report.patches)
-    if output_dir:
-        _write_pr_bundle(Path(output_dir), report, report.patches, rendered)
-
-
-@app.post("/api/patches/preview", dependencies=[Depends(_require_body_options)])
-async def preview_patches(req: PatchPreviewRequest) -> dict[str, Any]:
-    """Preview proposals in memory. A missing or uncached scan ID starts a new scan."""
-    tf_path = _terraform_dir(req.tf_dir, req.demo)
-    report = _REPORT_CACHE.get(req.scan_id) if req.scan_id else None
+@router.post("/api/patches/preview")
+async def preview_patches(req: PatchPreviewRequest, local: Local) -> dict[str, Any]:
+    settings = local.settings(req.demo)
+    report = local.reports.get((req.demo, req.scan_id))
     if report is None:
-        data_path = Path(req.data_dir) if req.data_dir else None
-        settings = _build_settings(demo=req.demo, data_dir=data_path)
-        report, _ = await _execute_scan(settings=settings, tf_dir=tf_path)
-
-    _preview_report(report, tf_path, req.output_dir)
-    _REPORT_CACHE[report.scan_id] = report
+        raise HTTPException(404, "Scan unavailable for preview.")
+    with FinOpsLakehouse(settings=settings) as lake:
+        if not lake.has_scan(req.scan_id):
+            raise HTTPException(404, "Scan unavailable for preview.")
+    _preview_report(local, report, req.export)
     return {
         "scan_id": report.scan_id,
         "patch_count": len(report.patches),
         "patches": [p.model_dump(mode="json") for p in report.patches],
     }
+
+
+async def operation_error(request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, (AWSReadOnlyViolation, AWSScanInProgress)):
+        status = 403 if isinstance(exc, AWSReadOnlyViolation) else 409
+        return JSONResponse({"detail": str(exc)}, status_code=status)
+    return JSONResponse(
+        {"detail": "Invalid request or unsafe local configuration."}, status_code=422
+    )
+
+
+def create_app(port: int = 8000) -> FastAPI:
+    application = FastAPI(
+        title="NervStack API",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
+    token = None
+    application.state.local = None
+    try:
+        config = APISettings(_env_file=None)
+        if valid_token(config.api_token):
+            application.state.local = LocalAPI.configure(config)
+            token = config.api_token
+    except (ValueError, OSError, SettingsError):
+        # The launcher refuses startup. Direct ASGI use remains closed on every API route.
+        pass
+    application.add_middleware(LocalAccess, port=port, token=token)
+    for error in (
+        RequestValidationError,
+        TerraformPreviewError,
+        ExportError,
+        PathError,
+        AWSReadOnlyViolation,
+        AWSScanInProgress,
+    ):
+        application.add_exception_handler(error, operation_error)
+    application.include_router(router)
+    return application
+
+
+app = create_app()

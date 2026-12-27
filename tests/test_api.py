@@ -1,192 +1,409 @@
-"""FastAPI backend and dashboard integration tests for NervStack."""
+"""Local HTTP boundary and offline dashboard regressions."""
 
 from __future__ import annotations
 
 import json
+import secrets
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import hcl2
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+from nervstack import cli
 from nervstack.api import server
-from nervstack.api.server import app
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
-from nervstack.schemas import TerraformPatch
+from nervstack.schemas import ScanReport, TerraformPatch
+from nervstack.storage.lakehouse import FinOpsLakehouse
 
-client = TestClient(app)
+URL = "http://127.0.0.1:8000"
+PREVIEW = "/api/patches/preview"
+SCANS = "/api/scans"
 
 
-def test_health_and_dashboard_html() -> None:
-    """Verify /health probe and interactive dashboard HTML rendering."""
+@pytest.fixture
+def token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.chdir(tmp_path)
+    value = secrets.token_urlsafe(32)
+    monkeypatch.setenv("NERVSTACK_API_TOKEN", value)
+    monkeypatch.setenv("NERVSTACK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NERVSTACK_EXPORT_DIR", str(tmp_path / "bundle"))
+    monkeypatch.delenv("NERVSTACK_TF_DIR", raising=False)
+    monkeypatch.delenv("NERVSTACK_API_ALLOW_LIVE", raising=False)
+    return value
+
+
+def client_for(token: str) -> TestClient:
+    return TestClient(
+        server.create_app(), base_url=URL, headers={"Authorization": f"Bearer {token}"}
+    )
+
+
+@pytest.fixture
+def client(token: str) -> Iterator[TestClient]:
+    with client_for(token) as client:
+        yield client
+
+
+@pytest.fixture
+def no_work(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    unexpected = Mock(side_effect=AssertionError("Rejected request performed work"))
+    for name in ("_execute_scan", "FinOpsLakehouse", "_write_pr_bundle", "_preview_report"):
+        monkeypatch.setattr(server, name, unexpected)
+    return unexpected
+
+
+def test_health_and_dashboard_html(client: TestClient, token: str, no_work: Mock) -> None:
     health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json() == {"status": "ok", "service": "nervstack", "vendor": "InfraNerv"}
-
+    assert health.json() == {"status": "ok", "service": "nervstack"}
     page = client.get("/")
-    assert page.status_code == 200
-    assert "NervStack" in page.text
-    assert "runScan(true)" in page.text
-    assert "/api/patches/preview" in page.text
-    assert "/api/patches/apply" not in page.text
-    assert "apply:" not in page.text
-    export = page.text.split("async function exportBundle()", 1)[1]
-    assert export.index("if (!res.ok)") < export.index("Exported")
-    assert "Bundle export failed" in export
+    assert page.status_code == 200 and "NervStack" in page.text
+    assert 'type="password"' in page.text and 'autocomplete="off"' in page.text
+    assert "onclick" not in page.text and "style=" not in page.text
+    csp = page.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "unsafe" not in csp and "frame-ancestors 'none'" in csp
+    assert page.headers["x-content-type-options"] == "nosniff"
+    assert page.headers["referrer-policy"] == "no-referrer"
+    assert "/dashboard.css" in page.text and ":root" in client.get("/dashboard.css").text
+    script = client.get("/dashboard.js")
+    assert "/dashboard.js" in page.text and script.headers["content-type"].startswith(
+        "text/javascript"
+    )
+    js = script.text
+    assert token not in page.text + js + health.text
+    assert 'Authorization: "Bearer "' in js and "export: true" in js and PREVIEW in js
+    assert js.count("runScan(") == 1 and 'addEventListener("click", runScan)' in js
+    assert "textContent" in js and "replaceChildren" in js
+    for forbidden in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "localStorage",
+        "sessionStorage",
+        "/api/patches/apply",
+        "apply:",
+        "output_dir",
+        "eval(",
+    ):
+        assert forbidden not in js
+    assert js.index("!response.ok") < js.index("success(await response.json())")
+    for message in (
+        "Authentication failed",
+        "Scan failed",
+        "Preview unavailable",
+        "Bundle export failed",
+    ):
+        assert message in js
+    no_work.assert_not_called()
 
 
-def test_preview_openapi() -> None:
-    spec = client.get("/openapi.json").json()
+def test_preview_openapi(client: TestClient) -> None:
+    for endpoint in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(endpoint).status_code == 404
+    spec = server.app.openapi()
     assert "/api/patches/apply" not in spec["paths"]
-    operation = spec["paths"]["/api/patches/preview"]["post"]
+    operation = spec["paths"][PREVIEW]["post"]
     schema = operation["requestBody"]["content"]["application/json"]["schema"]
     assert schema["$ref"] == "#/components/schemas/PatchPreviewRequest"
     models = spec["components"]["schemas"]
     assert "PatchApplyRequest" not in models
-    assert "apply" not in models["PatchPreviewRequest"]["properties"]
+    assert set(models["PatchPreviewRequest"]["properties"]) == {"scan_id", "demo", "export"}
+    assert models["PatchPreviewRequest"]["required"] == ["scan_id"]
     assert models["PatchPreviewRequest"]["additionalProperties"] is False
 
 
-def test_mutation_requests_fail_before_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("bad", [None, "", "short", "a" * 64, "hello world" * 5, "é" * 50])
+def test_insecure_config_fails_closed(
+    bad: str | None, monkeypatch: pytest.MonkeyPatch, token: str, no_work: Mock
 ) -> None:
-    monkeypatch.chdir(tmp_path)
+    if bad is None:
+        monkeypatch.delenv("NERVSTACK_API_TOKEN")
+        Path(".env").write_text("NERVSTACK_API_TOKEN=" + token)
+    else:
+        monkeypatch.setenv("NERVSTACK_API_TOKEN", bad)
+    with client_for(token) as client:
+        assert client.post(SCANS, json={}).status_code == 503
+        assert client.get("/health").status_code == 200
+    result = CliRunner().invoke(cli.app, ["serve"])
+    assert result.exit_code == 1 and token not in result.output
+    no_work.assert_not_called()
+
+
+def test_launcher(token: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock()
+    monkeypatch.setattr("uvicorn.run", run)
+    result = CliRunner().invoke(cli.app, ["serve", "--port", "8765"])
+    assert result.exit_code == 0 and token not in result.output
+    assert run.call_args.kwargs["host"] == "127.0.0.1"
+    assert run.call_args.kwargs["port"] == 8765 and run.call_args.kwargs["workers"] == 1
+    assert not run.call_args.kwargs["access_log"] and not run.call_args.kwargs["proxy_headers"]
+    assert token not in repr(server.APISettings()) + server.APISettings().model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [("GET", SCANS), ("POST", SCANS), ("GET", SCANS + "/scan-one"), ("POST", PREVIEW)],
+)
+def test_auth_before_parsing_or_access(
+    method: str, path: str, token: str, no_work: Mock, tmp_path: Path
+) -> None:
+    application = server.create_app()
+    application.state.local.reports = no_work
+    with TestClient(application, base_url=URL) as client:
+        for value in (
+            "",
+            token,
+            "Basic " + token,
+            "Bearer  " + token,
+            "Bearer " + secrets.token_hex(32),
+        ):
+            headers = {"Authorization": value} if value else {}
+            response = client.request(method, path, headers=headers, content=b"{")
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == "Bearer"
+            assert response.headers["cache-control"] == "no-store" and token not in response.text
+        duplicate = [("authorization", "Bearer " + token)] * 2
+        assert client.request(method, path, headers=duplicate).status_code == 401
+    assert not no_work.mock_calls and not list(tmp_path.iterdir())
+
+
+def test_network_boundary(client: TestClient, no_work: Mock) -> None:
+    for host in ("example.invalid", "localhost:9000", "127.0.0.1:8000.example.invalid"):
+        headers = {"host": host, "x-forwarded-host": "127.0.0.1:8000", "origin": URL}
+        assert client.post(SCANS, headers=headers, json={}).status_code == 400
+        assert client.get("/", headers=headers).status_code == 400
+    for origin in ("null", "https://127.0.0.1:8000", "http://localhost:8000", URL + ".invalid"):
+        assert client.post(SCANS, headers={"origin": origin}, json={}).status_code == 403
+    for key, value in (("origin", URL), ("host", "127.0.0.1:8000")):
+        assert client.get(SCANS, headers=[(key, value)] * 2).status_code in {400, 403}
+    for address in (URL, "http://localhost:8000"):
+        result = client.get(address + "/", headers={"origin": address})
+        assert result.status_code == 200 and "access-control-allow-origin" not in result.headers
+    no_work.assert_not_called()
+
+
+def test_mutation_requests_fail_before_work(
+    client: TestClient,
+    tmp_path: Path,
+    no_work: Mock,
+    token: str,
+) -> None:
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
     source = tmp_path / "main.tf"
     source.write_bytes(original)
-    unexpected = Mock(side_effect=AssertionError("Rejected requests must perform no work"))
-    cache = server._REPORT_CACHE.copy()
-    for name in (
-        "_terraform_dir",
-        "_build_settings",
-        "_execute_scan",
-        "FinOpsLakehouse",
-        "_write_pr_bundle",
+    assert client.post("/api/patches/apply", json={"apply": True}).status_code == 404
+    for field in (
+        "apply",
+        "execute",
+        "tf_dir",
+        "data_dir",
+        "output_dir",
+        "duckdb_path",
+        "parquet_dir",
+        "policy",
+        "api_allow_live",
+        "unknown",
     ):
-        monkeypatch.setattr(server, name, unexpected)
-    body = {"demo": True, "tf_dir": ".", "data_dir": "lake", "output_dir": "bundle"}
-    retired = client.post("/api/patches/apply", json={**body, "apply": True})
-    assert retired.status_code == 404
-    for endpoint in ("/api/patches/preview", "/api/scans"):
-        assert client.post(endpoint, params={"apply": True}, json=body).status_code == 422
-        for field in ({"apply": True}, {"apply": False}, {"execute": True}):
-            response = client.post(endpoint, json={**body, **field})
-            assert response.status_code == 422
-            assert response.json()["detail"][0]["type"] == "extra_forbidden"
-    unexpected.assert_not_called()
-    assert server._REPORT_CACHE == cache
-    assert list(tmp_path.iterdir()) == [source]
-    assert source.read_bytes() == original
-
-
-def test_scan_lifecycle_and_cached_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check scan history, detail, proposal rendering and explicit cached export."""
-    data_dir = tmp_path / "lake"
-    pr_dir = tmp_path / "pr_bundle"
-    tf_copy_dir = tmp_path / "infra"
-    tf_copy_dir.mkdir()
-    target_tf = tf_copy_dir / "main.tf"
-    original = (SAMPLE_INFRA / "main.tf").read_bytes()
-    target_tf.write_bytes(original)
-
-    scan_resp = client.post(
-        "/api/scans",
-        json={
-            "demo": True,
-            "lookback_days": 14,
-            "tf_dir": str(tf_copy_dir),
-            "data_dir": str(data_dir),
-            "output_dir": str(pr_dir),
-        },
+        for endpoint, body in ((PREVIEW, {"scan_id": "scan-one"}), (SCANS, {})):
+            assert client.post(endpoint, params={field: "x"}, json=body).status_code == 422
+            response = client.post(endpoint, json={**body, field: token})
+            assert response.status_code == 422 and token not in response.text
+        for endpoint in (SCANS, SCANS + "/scan-one"):
+            assert client.get(endpoint, params={field: "x"}).status_code == 422
+    for endpoint in (SCANS, PREVIEW):
+        for apply in (True, False):
+            assert client.post(endpoint, json={"apply": apply}).status_code == 422
+    for query in ("limit=2&limit=3", "demo=yes", "limit=0", "limit=201"):
+        assert client.get(SCANS + "?" + query).status_code == 422
+    for body in (
+        {"demo": 0},
+        {"export": "yes"},
+        {"lookback_days": "14"},
+        {"regions": []},
+        {"regions": ["../x"]},
+        {"regions": ["us-east-1"] * 2},
+    ):
+        assert client.post(SCANS, json=body).status_code == 422
+    assert (
+        client.post(
+            SCANS,
+            content=b'{"demo":false,"demo":true}',
+            headers={"content-type": "application/json"},
+        ).status_code
+        == 422
     )
-    assert scan_resp.status_code == 200, scan_resp.text
-    scan_data = scan_resp.json()
-    scan_id = scan_data["scan_id"]
-    assert len(scan_data["patches"]) == 8
-    assert len(scan_data["offenders"]) == 10
-    assert target_tf.read_bytes() == original
-    assert scan_data["total_potential_savings_usd"] > 1200.0
-
-    # Verify PR dry-run bundle artifacts were written
-    assert (pr_dir / "patches.json").exists()
-    assert (pr_dir / "remediation.patch").exists()
-    assert (pr_dir / "PR_SUMMARY.md").exists()
-    assert len(json.loads((pr_dir / "patches.json").read_text(encoding="utf-8"))) == 8
-
-    # Verify list & detail endpoints
-    list_resp = client.get("/api/scans", params={"data_dir": str(data_dir)})
-    assert list_resp.status_code == 200
-    assert any(row["scan_id"] == scan_id for row in list_resp.json()["scans"])
-
-    detail_resp = client.get(f"/api/scans/{scan_id}", params={"data_dir": str(data_dir)})
-    assert detail_resp.status_code == 200
-    assert len(detail_resp.json()["patches"]) == 8
-
-    missing_resp = client.get("/api/scans/scan-does-not-exist", params={"data_dir": str(data_dir)})
-    assert missing_resp.status_code == 404
-
-    scan = Mock(side_effect=AssertionError("Cache hit started another scan"))
-    monkeypatch.setattr(server, "_execute_scan", scan)
-    bundle = tmp_path / "preview"
-    body = {
-        "scan_id": scan_id,
-        "demo": True,
-        "tf_dir": str(tf_copy_dir),
-        "data_dir": str(data_dir),
-        "output_dir": str(bundle),
-    }
-    response = client.post("/api/patches/preview", json=body)
-    assert response.status_code == 200, response.text
-    assert response.json() == {
-        "scan_id": scan_id,
-        "patch_count": 8,
-        "patches": scan_data["patches"],
-    }
-    assert json.loads((bundle / "patches.json").read_text()) == scan_data["patches"]
-    assert "+removed {" in (bundle / "remediation.patch").read_text()
-    assert "For review only" in (bundle / "PR_SUMMARY.md").read_text()
-    patches = [TerraformPatch.model_validate(p) for p in response.json()["patches"]]
-    rendered = TerraformPatchEngine(tf_copy_dir).preview_patched_files(patches)
-    assert "removed" in hcl2.loads(rendered["infra/main.tf"])
-    assert target_tf.read_bytes() == original
-
-    failed = tmp_path / "failed"
-    failed.mkdir()
-    (failed / "PR_SUMMARY.md").symlink_to(target_tf)
-    refused = client.post("/api/patches/preview", json={**body, "output_dir": str(failed)})
-    assert refused.status_code == 422
-    assert "links" in refused.json()["detail"]
-    assert not (failed / "patches.json").exists()
-    assert target_tf.read_bytes() == original
-    scan.assert_not_called()
+    assert client.post(SCANS, content=b"x" * 16385).status_code == 413
+    assert client.request("GET", SCANS, json={"data_dir": "."}).status_code == 422
+    assert client.post(PREVIEW, json={}).status_code == 422
+    assert client.post(PREVIEW, json={"scan_id": "missing"}).status_code == 404
+    assert client.get(SCANS + "/bad$id").status_code == 422
+    assert client.post(SCANS, json={"demo": False}).status_code == 403
+    assert client.get(SCANS + "?demo=false").status_code == 403
+    no_work.assert_not_called()
+    assert list(tmp_path.iterdir()) == [source] and source.read_bytes() == original
 
 
-def test_api_demo_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Preview packaged Terraform, then preview against a renamed fixture copy."""
-    monkeypatch.chdir(tmp_path)
+def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = Path("infra")
+    workspace.mkdir()
+    monkeypatch.setenv("NERVSTACK_TF_DIR", str(workspace))
+    source = workspace / "main.tf"
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
-    response = client.post("/api/patches/preview", json={"demo": True, "data_dir": str(tmp_path)})
-    assert response.status_code == 200
-    assert response.json()["patch_count"] == 8
-    assert server._REPORT_CACHE[response.json()["scan_id"]].account_mode == "demo"
+    source.write_bytes(original)
+    bundle = Path("bundle")
+    with client_for(token) as client:
+        scan = client.post(
+            SCANS, json={"lookback_days": 14, "export": True}, headers={"origin": URL}
+        )
+        assert scan.status_code == 200, scan.text
+        assert scan.headers["cache-control"] == "no-store" and token not in scan.text
+        data = scan.json()
+        scan_id = data["scan_id"]
+        assert len(data["patches"]) == 8 and len(data["offenders"]) == 10
+        assert data["total_potential_savings_usd"] > 1200.0 and data["account_mode"] == "demo"
+        assert source.read_bytes() == original
+        assert len(json.loads((bundle / "patches.json").read_text())) == 8
+        assert (bundle / "remediation.patch").exists() and (bundle / "PR_SUMMARY.md").exists()
+        assert [row["scan_id"] for row in client.get(SCANS).json()["scans"]] == [scan_id]
+        detail = client.get(f"{SCANS}/{scan_id}?limit=1").json()
+        assert len(detail["patches"]) == 8 and len(detail["offenders"]) == 1
+        assert client.get(SCANS + "/scan-does-not-exist").status_code == 404
+
+        unexpected = Mock(side_effect=AssertionError("Preview started another scan"))
+        monkeypatch.setattr(server, "_execute_scan", unexpected)
+        body = {"scan_id": scan_id, "export": True}
+        (bundle / "patches.json").unlink()
+        response = client.post(PREVIEW, json=body)
+        assert response.json() == {"scan_id": scan_id, "patch_count": 8, "patches": data["patches"]}
+        assert json.loads((bundle / "patches.json").read_text()) == data["patches"]
+        assert "+removed {" in (bundle / "remediation.patch").read_text()
+        assert "For review only" in (bundle / "PR_SUMMARY.md").read_text()
+        assert all(token not in f.read_text() for f in bundle.iterdir())
+        patches = [TerraformPatch.model_validate(p) for p in data["patches"]]
+        rendered = TerraformPatchEngine(workspace).preview_patched_files(patches)
+        assert "removed" in hcl2.loads(rendered["infra/main.tf"])
+        assert source.read_bytes() == original
+
+        bundle.rename("previous")
+        bundle.mkdir()
+        (bundle / "PR_SUMMARY.md").symlink_to(source.absolute())
+        assert client.post(PREVIEW, json=body).status_code == 422
+        assert client.post(SCANS, json={"export": True}).status_code == 422
+        assert not (bundle / "patches.json").exists() and source.read_bytes() == original
+        (bundle / "PR_SUMMARY.md").unlink()
+        for invalid in (original + b"\nprivate_value = {", b"\xff"):
+            source.write_bytes(invalid)
+            error = client.post(PREVIEW, json=body)
+            assert error.status_code == 422 and "private_value" not in error.text
+            assert not list(bundle.iterdir()) and source.read_bytes() == invalid
+        unexpected.assert_not_called()
+
+    # History persists across restarts, but a fresh process cannot preview cached proposals.
+    with client_for(token) as fresh:
+        assert fresh.get(f"{SCANS}/{scan_id}").status_code == 200
+        assert fresh.post(PREVIEW, json=body).status_code == 404
+    workspace.rename("renamed")
+    monkeypatch.setenv("NERVSTACK_TF_DIR", "renamed")
+    with client_for(token) as other:
+        assert other.get(SCANS).json()["scans"] == []
+        assert other.get(f"{SCANS}/{scan_id}").status_code == 404
+        assert other.post(PREVIEW, json=body).status_code == 404
+
+
+def test_api_demo_defaults(client: TestClient) -> None:
+    original = (SAMPLE_INFRA / "main.tf").read_bytes()
+    response = client.post(SCANS, json={})
+    assert response.status_code == 200 and response.json()["account_mode"] == "demo"
+    scan_id = response.json()["scan_id"]
+    preview = client.post(PREVIEW, json={"scan_id": scan_id})
+    assert preview.status_code == 200 and preview.json()["patch_count"] == 8
+    assert not Path("bundle").exists()
     assert (SAMPLE_INFRA / "main.tf").read_bytes() == original
 
-    copy = tmp_path / "renamed"
-    copy.mkdir()
-    source = copy / "main.tf"
-    source.write_bytes(original)
-    body = {"demo": True, "scan_id": response.json()["scan_id"], "tf_dir": str(copy)}
-    preview = client.post("/api/patches/preview", json=body)
-    assert preview.status_code == 200
-    assert preview.json() == response.json()
-    assert source.read_bytes() == original
 
-    for invalid in (original + b"\nprivate_value = {", b"\xff"):
-        source.write_bytes(invalid)
-        error = client.post("/api/patches/preview", json={**body, "output_dir": "failed"})
-        assert error.status_code == 422
-        assert "private_value" not in error.text
-        assert not (tmp_path / "failed").exists()
-        assert source.read_bytes() == invalid
+def test_live_opt_in_and_cache_context(token: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NERVSTACK_API_ALLOW_LIVE", "true")
+    Path("infra").mkdir()
+    monkeypatch.setenv("NERVSTACK_TF_DIR", "infra")
+    monkeypatch.setattr(server, "_CACHE_LIMIT", 2)
+
+    async def synthetic(settings, tf_dir):
+        assert tf_dir == Path("infra").absolute()
+        mode = "demo" if settings.demo_mode else "live"
+        report = ScanReport(scan_id=f"scan-{secrets.token_hex(16)}", account_mode=mode)
+        with FinOpsLakehouse(settings) as lake:
+            lake.ingest_report(report)
+        return report, {}
+
+    run = AsyncMock(side_effect=synthetic)
+    monkeypatch.setattr(server, "_execute_scan", run)
+    with client_for(token) as client:
+        first = client.post(SCANS, json={}).json()["scan_id"]
+        live = client.post(SCANS, json={"demo": False}).json()["scan_id"]
+        assert live != first
+        assert client.get(SCANS).json()["scans"][0]["scan_id"] == first
+        assert client.get(SCANS + "?demo=false").json()["scans"][0]["scan_id"] == live
+        assert client.get(f"{SCANS}/{live}").status_code == 404
+        assert client.post(PREVIEW, json={"scan_id": live}).status_code == 404
+        assert client.post(PREVIEW, json={"scan_id": live, "demo": False}).status_code == 200
+        assert client.post(SCANS, json={}).status_code == 200
+        assert client.post(PREVIEW, json={"scan_id": first}).status_code == 404
+        assert client.get(f"{SCANS}/{first}").status_code == 200
+        assert run.await_count == 3
+
+
+def test_busy_and_sanitized_failure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    with server._operation_lock:
+        assert client.post(SCANS, json={}).status_code == 409
+        assert client.get(SCANS).status_code == 409
+        assert client.post(PREVIEW, json={"scan_id": "scan-one"}).status_code == 409
+    monkeypatch.setattr(server, "_execute_scan", AsyncMock(side_effect=RuntimeError(token)))
+    result = client.post(SCANS, json={})
+    assert result.status_code == 500 and token not in result.text
+    assert result.headers["cache-control"] == "no-store" and not server._operation_lock.locked()
+
+
+@pytest.mark.parametrize(
+    "name,location",
+    [
+        ("NERVSTACK_TF_DIR", "."),
+        ("NERVSTACK_DATA_DIR", "bundle/data"),
+        ("NERVSTACK_EXPORT_DIR", "data/export"),
+        ("NERVSTACK_PARQUET_DIR", "other"),
+        ("NERVSTACK_DUCKDB_PATH", "other.db"),
+        ("NERVSTACK_API_ALLOW_LIVE", "true"),
+    ],
+)
+def test_invalid_roots_and_missing_live_workspace(
+    token: str,
+    monkeypatch: pytest.MonkeyPatch,
+    no_work: Mock,
+    tmp_path: Path,
+    name: str,
+    location: str,
+) -> None:
+    monkeypatch.setenv(name, location)
+    with client_for(token) as client:
+        assert client.post(SCANS, json={}).status_code == 503
+        assert client.get(SCANS).status_code == 503
+    no_work.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_workspace_change_requires_restart(
+    token: str, monkeypatch: pytest.MonkeyPatch, no_work: Mock
+) -> None:
+    Path("infra").mkdir()
+    monkeypatch.setenv("NERVSTACK_TF_DIR", "infra")
+    with client_for(token) as client:
+        Path("infra").rename("old")
+        Path("infra").mkdir()
+        assert client.post(SCANS, json={}).status_code == 422
+        assert client.get(SCANS).status_code == 422
+    no_work.assert_not_called()

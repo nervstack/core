@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
+from nervstack.paths import PathError, read_text, regular_file
 from nervstack.schemas import ActionType, MLVerdict, ResourceFinding
 
 DEFAULT_POLICY_YAML = """\
@@ -47,13 +48,22 @@ class NervStackPolicy(BaseModel):
 
     @classmethod
     def load(cls, path: Path | None = None) -> NervStackPolicy:
-        target = path or Path(".nervstack.yaml")
+        target = regular_file(path or Path(".nervstack.yaml"))
         if path is None and not target.exists():
-            # Keep existing exclusions active until the workspace policy is migrated.
-            target = Path(".cloudreaper.yaml")
-        raw_text = target.read_text(encoding="utf-8") if target.exists() else DEFAULT_POLICY_YAML
-        data: dict[str, Any] = yaml.safe_load(raw_text) or {}
-        return cls.model_validate(data)
+            target = regular_file(Path(".cloudreaper.yaml"))
+        raw_text = (
+            DEFAULT_POLICY_YAML
+            if path is None and not target.exists()
+            else read_text(target, 256 * 1024)
+        )
+        try:
+            # Reject aliases before construction to bound YAML expansion.
+            if any(isinstance(token, yaml.AliasToken) for token in yaml.scan(raw_text)):
+                raise PathError("Policy aliases are unsupported.")
+            data: dict[str, Any] = yaml.safe_load(raw_text) or {}
+            return cls.model_validate(data)
+        except (yaml.YAMLError, ValueError, RecursionError) as exc:
+            raise PathError("Invalid local policy configuration.") from exc
 
 
 def enforce_policy_guardrails(

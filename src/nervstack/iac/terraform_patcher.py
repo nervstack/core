@@ -15,6 +15,7 @@ import hcl2
 from lark.exceptions import UnexpectedInput
 
 from nervstack.demo import SAMPLE_INFRA
+from nervstack.paths import PathError, directory, read_text, regular_file
 from nervstack.schemas import (
     ActionType,
     MLVerdict,
@@ -94,10 +95,20 @@ class TerraformPreviewError(ValueError):
     """A workspace or syntax error safe to report without revealing source text."""
 
 
+_MAX_SOURCE = 2 * 1024 * 1024
+_MAX_TOTAL = 16 * 1024 * 1024
+_MAX_ENTRIES = 10000
+_SKIP_DIRS = {"node_modules", "venv", "__pycache__", "terraform.tfstate.d"}
+
+
+def _ignored(name: str) -> bool:
+    return name.startswith(".") or name in _SKIP_DIRS
+
+
 def _read_source(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        return read_text(path, _MAX_SOURCE)
+    except PathError as exc:
         raise TerraformPreviewError(
             "Cannot read Terraform source. Check file permissions and UTF-8 encoding."
         ) from exc
@@ -117,36 +128,54 @@ class TerraformPatchEngine:
     """Maps recommendations to in-memory Terraform proposals with HCL syntax checks."""
 
     def __init__(self, tf_dir: Path | str = SAMPLE_INFRA) -> None:
-        self.tf_dir = Path(tf_dir)
+        try:
+            self.tf_dir = directory(Path(tf_dir))
+        except PathError as exc:
+            raise TerraformPreviewError("Invalid Terraform workspace directory.") from exc
 
-    def _in_workspace(self, path: Path) -> bool:
-        """Keep the bundled example separate even when scanning a parent checkout."""
-        root = self.tf_dir.resolve()
-        resolved = path.resolve()
-        return resolved.is_relative_to(root) and (
-            root == SAMPLE_INFRA or not resolved.is_relative_to(SAMPLE_INFRA)
-        )
+    def _sources(self) -> list[Path]:
+        """Bound directory enumeration, including skipped entries, before parsing any HCL."""
+        files = []
+        pending = [self.tf_dir]
+        entries = total = 0
+        try:
+            while pending:
+                root = directory(pending.pop(), required=True)
+                if len(root.relative_to(self.tf_dir).parts) > 32:
+                    raise PathError("Workspace exceeds the directory depth limit.")
+                with os.scandir(root) as children:
+                    for entry in children:
+                        entries += 1
+                        if entries > _MAX_ENTRIES:
+                            raise PathError("Workspace exceeds the entry limit.")
+                        path = root / entry.name
+                        if _ignored(entry.name) or path == SAMPLE_INFRA:
+                            continue
+                        if entry.is_symlink():
+                            raise PathError("Workspace links are unsupported.")
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(path)
+                        elif entry.name.endswith(".tf"):
+                            info = regular_file(path, required=True).lstat()
+                            total += info.st_size
+                            if (
+                                info.st_size > _MAX_SOURCE
+                                or total > _MAX_TOTAL
+                                or len(files) >= 512
+                            ):
+                                raise PathError("Workspace exceeds the source limit.")
+                            files.append(path)
+        except (OSError, PathError) as exc:
+            raise TerraformPreviewError(
+                "Cannot index workspace. Check links, file types, permissions and size limits."
+            ) from exc
+        return sorted(files)
 
     def index_workspace(self) -> list[IndexedTerraformBlock]:
-        """Parse all .tf files in tf_dir via python-hcl2 and locate exact block line spans."""
-        if not self.tf_dir.exists():
-            return []
-
-        def fail_walk(error: OSError) -> None:
-            raise TerraformPreviewError("Cannot read the Terraform workspace directory.") from error
-
-        # Unlike rglob, report unreadable directories instead of silently omitting files.
-        files = (
-            Path(root) / name
-            for root, _, names in os.walk(self.tf_dir, onerror=fail_walk)
-            for name in names
-            if name.endswith(".tf")
-        )
+        """Parse regular .tf sources and locate exact block line spans."""
         indexed: list[IndexedTerraformBlock] = []
         skipped_invalid = False
-        for tf_file in sorted(files):
-            if not self._in_workspace(tf_file):
-                continue
+        for tf_file in self._sources():
             source = _read_source(tf_file)
             try:
                 parsed = hcl2.loads(source)
@@ -161,10 +190,7 @@ class TerraformPatchEngine:
 
             for tf_type, tf_name, start_line, end_line, raw_hcl in spans:
                 attrs = ast_lookup.get((tf_type, tf_name), {})
-                try:
-                    rel_path = str(tf_file.relative_to(self.tf_dir.parent))
-                except ValueError:
-                    rel_path = str(tf_file)
+                rel_path = str(tf_file.relative_to(self.tf_dir.parent))
                 indexed.append(
                     IndexedTerraformBlock(
                         file_path=tf_file,
@@ -185,9 +211,12 @@ class TerraformPatchEngine:
         self,
         findings: Sequence[ResourceFinding],
         verdicts: Sequence[MLVerdict],
+        *,
+        blocks: list[IndexedTerraformBlock] | None = None,
     ) -> list[TerraformPatch]:
         """Generate Terraform proposals for actionable verdicts matching .tf blocks."""
-        blocks = self.index_workspace()
+        if blocks is None:
+            blocks = self.index_workspace()
         if not blocks:
             return []
 
@@ -243,12 +272,22 @@ class TerraformPatchEngine:
     def resolve_patch_file(self, target_file: str) -> Path:
         """Resolve the workspace-prefixed paths produced by index_workspace, never via CWD."""
         target = Path(target_file)
-        # A cached preview may be opened against a renamed copy of the workspace.
-        for candidate in (self.tf_dir.parent / target, self.tf_dir / target.name):
-            if self._in_workspace(candidate) and candidate.is_file():
-                return candidate
-        msg = f"Cannot locate Terraform target file '{target_file}'"
-        raise FileNotFoundError(msg)
+        if (
+            target.is_absolute()
+            or target.drive
+            or len(target.parts) < 2
+            or target.parts[0] != self.tf_dir.name
+            or not target.name.endswith(".tf")
+            or any(_ignored(part) for part in target.parts[1:])
+        ):
+            raise FileNotFoundError("Invalid Terraform target.")
+        candidate = self.tf_dir.parent / target
+        if self.tf_dir != SAMPLE_INFRA and candidate.is_relative_to(SAMPLE_INFRA):
+            raise FileNotFoundError("Invalid Terraform target.")
+        try:
+            return regular_file(candidate, required=True)
+        except PathError as exc:
+            raise FileNotFoundError("Invalid Terraform target.") from exc
 
     def _match_finding_to_block(
         self,

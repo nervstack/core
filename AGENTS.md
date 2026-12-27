@@ -38,7 +38,9 @@ explain potential waste and propose reviewable Terraform changes.
 - Missing telemetry never proves inactivity. Never claim an optimization is safe
   without sufficient evidence.
 - Never put credentials, private Terraform state or customer infrastructure data in
-  source control or public reports. Keep the unauthenticated API private.
+  source control or public reports. Keep the API on loopback.
+  Use `nervstack serve` with an ephemeral `NERVSTACK_API_TOKEN`. Keep paths
+  operator-controlled and writable roots separate from the Terraform workspace.
 - Use synthetic fixtures and mocks by default. Never run live AWS scans or
   infrastructure-changing commands in development tests. Always specify `--demo`
   for scans, patch previews and doctor. Use temporary storage and fixture copies.

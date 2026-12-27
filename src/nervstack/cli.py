@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import stat
+import re
+import secrets
+from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +14,7 @@ from typing import Annotated
 
 import typer
 from botocore.exceptions import BotoCoreError, ClientError
+from pydantic_settings import SettingsError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -21,20 +24,27 @@ from nervstack.config import Settings, get_settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
+from nervstack.paths import PathError, directory, make_directory, regular_file, separate, writable
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
-from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
+from nervstack.scanners.base import (
+    AsyncScanRunner,
+    PricingCatalog,
+    create_boto_client,
+    gather_scoped,
+)
 from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
 from nervstack.scanners.commitments import CommitmentAdvisor
 from nervstack.scanners.ec2_ebs import EC2EBSScanner
 from nervstack.scanners.network_s3 import NetworkS3Scanner
 from nervstack.scanners.rds import RDSScanner
 from nervstack.schemas import MetricSeries, ResourceFinding, ScanReport, TerraformPatch, utc_now
-from nervstack.storage.lakehouse import FinOpsLakehouse
+from nervstack.storage.lakehouse import FinOpsLakehouse, validate_partitions, validate_storage
 
 app = typer.Typer(
     name="nervstack",
     help="NervStack — Proof before delete. Investigate AWS costs and preview Terraform changes.",
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,
 )
 console = Console()
 
@@ -45,7 +55,11 @@ def _build_settings(
     lookback_days: int | None = None,
     data_dir: Path | None = None,
 ) -> Settings:
-    base = get_settings()
+    try:
+        base = get_settings()
+    except (ValueError, OSError, SettingsError) as exc:
+        typer.echo("Invalid NervStack settings.", err=True)
+        raise typer.Exit(code=1) from exc
     updates: dict[str, object] = {}
     if demo is not None:
         updates["demo_mode"] = demo
@@ -60,47 +74,48 @@ def _build_settings(
     return base.model_copy(update=updates) if updates else base
 
 
-def _terraform_dir(tf_dir: Path | None, demo: bool) -> Path:
-    """Use bundled examples only in demo mode. Preserve the live workspace default."""
+def _terraform_dir(tf_dir: Path | None, demo: bool) -> Path | None:
+    """Live CLI scans can collect inventory without a local Terraform workspace."""
     if tf_dir is not None:
-        if not tf_dir.is_dir():
-            raise TerraformPreviewError("Choose an existing Terraform workspace directory.")
-        return tf_dir
-    return SAMPLE_INFRA if demo else Path("demo/sample_infra")
+        return directory(tf_dir, required=True)
+    if demo:
+        return directory(SAMPLE_INFRA, required=True)
+    default = directory(Path("demo/sample_infra"))
+    return default if default.exists() else None
 
 
 class ExportError(ValueError):
     """An artifact destination is unsafe or could not be written."""
 
 
-_TERRAFORM_SUFFIXES = (".tf", ".tf.json", ".tfvars", ".tfvars.json", ".tfstate")
+_BUNDLE_FILES = ("patches.json", "remediation.patch", "PR_SUMMARY.md")
+
+
+def _export_directory(path: Path, members: Iterable[str] = _BUNDLE_FILES) -> Path:
+    try:
+        root = directory(writable(path), output=True)
+        for name in members:
+            if not name or name in {".", ".."} or Path(name).name != name:
+                raise ExportError("Invalid export filename.")
+            regular_file(writable(root / name))
+        return root
+    except PathError as exc:
+        raise ExportError(f"Cannot export artifacts. {exc}") from exc
 
 
 def _export_text(directory: Path, artifacts: dict[str, str]) -> None:
-    """Preflight all destinations, then publish regular files without following links."""
+    """Stage every member before publishing regular files one at a time."""
     try:
-        if directory.name.lower().endswith(_TERRAFORM_SUFFIXES):
-            raise ExportError("Choose an export directory without a Terraform file extension.")
-        for name in artifacts:
-            if not name or name.lower().endswith(_TERRAFORM_SUFFIXES):
-                raise ExportError("Choose an export file outside Terraform source and state.")
-            try:
-                info = (directory / name).lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ExportError("Choose regular export files without symbolic or hard links.")
-
-        # Stage beside the destinations so a late link cannot redirect a truncating write.
-        directory.mkdir(parents=True, exist_ok=True)
+        directory = make_directory(_export_directory(directory, artifacts))
         with TemporaryDirectory(dir=directory) as staging:
             for name, content in artifacts.items():
                 staged = Path(staging) / name
                 staged.touch(mode=0o600, exist_ok=False)
                 staged.write_text(content, encoding="utf-8")
+            _export_directory(directory, artifacts)
             for name in artifacts:
                 (Path(staging) / name).replace(directory / name)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, PathError) as exc:
         raise ExportError("Cannot export artifacts. Check the directory and permissions.") from exc
 
 
@@ -114,8 +129,13 @@ def _write_pr_bundle(
     patches_payload = [p.model_dump(mode="json") for p in patches]
     combined_diff = "\n".join(p.unified_diff for p in patches if p.unified_diff)
     total_patch_savings = round(sum(p.monthly_savings_usd for p in patches), 2)
+
+    def label(value: str) -> str:
+        # Keep file names and generated labels inside a single Markdown code span.
+        return re.sub(r"[\x00-\x1f`|<>]", "_", value)
+
     lines = [
-        f"# NervStack — Terraform proposals ({report.scan_id})",
+        f"# NervStack — Terraform proposals ({label(report.scan_id)})",
         "",
         "For review only. No source or infrastructure was changed. Savings are estimates.",
         "HCL syntax checks do not verify resource identity, provider behavior or safety.",
@@ -132,14 +152,14 @@ def _write_pr_bundle(
     ]
     for patch in patches:
         lines.append(
-            f"| `{patch.resource_block}` | `{patch.action_type.value}` | "
+            f"| `{label(patch.resource_block)}` | `{patch.action_type.value}` | "
             f"`{patch.risk_level.value}` | ${patch.monthly_savings_usd:,.2f} |"
         )
 
     if patched_files:
         lines.extend(["", "## Files Previewed in Memory (HCL Syntax Only)", ""])
         for rel_path in sorted(patched_files):
-            lines.append(f"- `{rel_path}`")
+            lines.append(f"- `{label(rel_path)}`")
 
     if report.account_mode == "demo":
         lines.insert(2, "**Synthetic demo data. Do not deploy these changes.**\n")
@@ -153,13 +173,36 @@ def _write_pr_bundle(
     )
 
 
+def _validate_locations(settings: Settings, workspace: Path | None, output: Path | None) -> None:
+    root, db, lake = validate_storage(settings)
+    if workspace is not None:
+        workspace = directory(workspace, required=True)
+        separate(root, workspace)
+    if output is not None:
+        bundle = _export_directory(output)
+        if workspace is not None:
+            separate(bundle, workspace)
+        # A CLI operator can keep a bundle under --data-dir . outside managed files.
+        if bundle == root or root.is_relative_to(bundle):
+            raise PathError("Choose a dedicated export directory.")
+        for location in (lake, db, root / "pricing_cache.json"):
+            separate(location, bundle)
+
+
 async def _execute_scan(
     settings: Settings,
-    tf_dir: Path,
+    tf_dir: Path | None,
 ) -> tuple[ScanReport, dict[str, MetricSeries]]:
+    _validate_locations(settings, tf_dir, None)
+    validate_partitions(settings.parquet_dir)
+    policy = NervStackPolicy.load()
+    engine = TerraformPatchEngine(tf_dir) if tf_dir else None
+    blocks = engine.index_workspace() if engine else []
     started_at = utc_now()
-    scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}"
+    scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(16)}"
 
+    if not settings.aws_regions:
+        raise PathError("Choose at least one AWS region.")
     if settings.demo_mode:
         from nervstack.demo.seed_moto import synthetic_aws
 
@@ -168,12 +211,19 @@ async def _execute_scan(
         scope = exclusive_aws_access()
 
     with scope:
+        pricing = PricingCatalog(
+            cache_path=settings.data_dir / "pricing_cache.json",
+            enable_live_api=not settings.demo_mode,
+            use_disk_cache=not settings.demo_mode,
+        )
         runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
         try:
             ec2, rds, net = await gather_scoped(
-                EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
-                RDSScanner(runner=runner, settings=settings).scan_all_regions(),
-                NetworkS3Scanner(runner=runner, settings=settings).scan_all_regions(),
+                EC2EBSScanner(runner=runner, settings=settings, pricing=pricing).scan_all_regions(),
+                RDSScanner(runner=runner, settings=settings, pricing=pricing).scan_all_regions(),
+                NetworkS3Scanner(
+                    runner=runner, settings=settings, pricing=pricing
+                ).scan_all_regions(),
             )
             raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
             cache = nullcontext() if settings.demo_mode else FinOpsLakehouse(settings=settings)
@@ -187,7 +237,6 @@ async def _execute_scan(
             runner.shutdown()
 
         classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
-        policy = NervStackPolicy.load()
         classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
             classified_findings, verdicts, policy
         )
@@ -197,7 +246,9 @@ async def _execute_scan(
             demo_mode=settings.demo_mode,
             primary_region=settings.aws_regions[0],
         )
-    patches = TerraformPatchEngine(tf_dir).generate_patches(classified_findings, verdicts)
+    patches = (
+        engine.generate_patches(classified_findings, verdicts, blocks=blocks) if engine else []
+    )
     warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
     for note in policy_notes:
         warnings.append({"scope": "policy_guardrail", "code": "BLOCKED_BY_POLICY", "message": note})
@@ -229,11 +280,20 @@ def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | No
         console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
     try:
         tf_dir = _terraform_dir(tf_dir, settings.demo_mode)
+        _validate_locations(settings, tf_dir, output_dir)
         report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
-        rendered = TerraformPatchEngine(tf_dir).preview_patched_files(report.patches)
+        rendered = (
+            TerraformPatchEngine(tf_dir).preview_patched_files(report.patches) if tf_dir else {}
+        )
         if output_dir is not None:
             _write_pr_bundle(output_dir, report, report.patches, rendered)
-    except (AWSReadOnlyViolation, AWSScanInProgress, TerraformPreviewError, ExportError) as exc:
+    except (
+        AWSReadOnlyViolation,
+        AWSScanInProgress,
+        TerraformPreviewError,
+        ExportError,
+        PathError,
+    ) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
     return report
@@ -333,10 +393,14 @@ def report(
 ) -> None:
     """Query DuckDB lakehouse for waste summary by service, top offenders, and scan trends."""
     settings = _build_settings(data_dir=data_dir)
-    with FinOpsLakehouse(settings=settings) as lake:
-        by_service = lake.get_waste_summary_by_service(scan_id=scan_id)
-        offenders = lake.get_top_offenders(scan_id=scan_id, limit=limit)
-        trend = lake.get_scan_trend(limit=15)
+    try:
+        with FinOpsLakehouse(settings=settings) as lake:
+            by_service = lake.get_waste_summary_by_service(scan_id=scan_id)
+            offenders = lake.get_top_offenders(scan_id=scan_id, limit=limit)
+            trend = lake.get_scan_trend(limit=15)
+    except (OSError, ValueError) as exc:
+        typer.echo("Cannot read the selected report or storage directory.", err=True)
+        raise typer.Exit(code=1) from exc
 
     if as_json:
         payload = {
@@ -419,18 +483,20 @@ def export_ddl(
 ) -> None:
     """Generate AWS Athena DDL for querying the Hive-partitioned Parquet lake."""
     settings = _build_settings()
-    with FinOpsLakehouse(settings=settings) as lake:
-        ddl = lake.generate_athena_ddl(s3_bucket=bucket, database_name=database)
-
-    if output is not None:
-        try:
-            _export_text(output.parent, {output.name: ddl})
-        except ExportError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=1) from None
-        console.print(f"[green]Wrote Athena DDL to {output}[/green]")
-    else:
-        typer.echo(ddl)
+    try:
+        ddl = FinOpsLakehouse.athena_ddl(bucket or settings.s3_lake_bucket, database)
+        if output is None:
+            typer.echo(ddl)
+            return
+        target = writable(output)
+        if target.suffix.lower() not in {".sql", ".txt"}:
+            raise ExportError("Choose a .sql or .txt export file.")
+        separate(target, directory(settings.data_dir))
+        _export_text(target.parent, {target.name: ddl})
+        typer.echo(f"Wrote Athena DDL to {output}")
+    except ValueError as exc:
+        typer.echo(f"Cannot export DDL. {exc}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 @app.command()
@@ -444,15 +510,9 @@ def doctor(
     settings = _build_settings(demo=demo, data_dir=data_dir)
     checks: list[dict[str, str]] = []
     try:
-        with FinOpsLakehouse(settings=settings):
-            checks.append(
-                {"check": "duckdb_lakehouse", "status": "ok", "detail": str(settings.duckdb_path)}
-            )
-    except (OSError, RuntimeError, ValueError) as exc:
-        checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": str(exc)})
-    try:
         tf_dir = _terraform_dir(tf_dir, demo)
-        blocks = TerraformPatchEngine(tf_dir).index_workspace()
+        _validate_locations(settings, tf_dir, None)
+        blocks = TerraformPatchEngine(tf_dir).index_workspace() if tf_dir else []
         checks.append(
             {
                 "check": "terraform_ast",
@@ -462,6 +522,24 @@ def doctor(
         )
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         checks.append({"check": "terraform_ast", "status": "fail", "detail": str(exc)})
+    if checks[-1]["status"] != "fail":
+        try:
+            with FinOpsLakehouse(settings=settings):
+                checks.append(
+                    {
+                        "check": "duckdb_lakehouse",
+                        "status": "ok",
+                        "detail": str(settings.duckdb_path),
+                    }
+                )
+        except (OSError, RuntimeError, ValueError) as exc:
+            checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": str(exc)})
+    if checks[-1]["status"] == "fail":
+        if as_json:
+            typer.echo(json.dumps({"checks": checks}, indent=2))
+        else:
+            typer.echo(checks[-1]["detail"], err=True)
+        raise typer.Exit(code=1)
     if settings.demo_mode:
         checks.append(
             {
@@ -504,7 +582,11 @@ def policy_check(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Validate .nervstack.yaml blast-radius and tag protection rules."""
-    pol = NervStackPolicy.load(policy_file)
+    try:
+        pol = NervStackPolicy.load(policy_file)
+    except PathError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
     if as_json:
         typer.echo(pol.model_dump_json(indent=2))
         return
@@ -516,6 +598,29 @@ def policy_check(
     tbl.add_row("Max Cost / Patch", f"${pol.blast_radius.max_monthly_cost_usd_per_patch:.2f}/mo")
     tbl.add_row("Max Patches / Run", str(pol.blast_radius.max_patches_per_run))
     console.print(tbl)
+
+
+@app.command()
+def serve(port: Annotated[int, typer.Option(min=1, max=65535)] = 8000) -> None:
+    """Serve the authenticated dashboard on IPv4 loopback with one worker."""
+    import uvicorn
+
+    from nervstack.api.server import create_app
+
+    api = create_app(port)
+    if api.state.local is None:
+        typer.echo("Check NERVSTACK_API_TOKEN and the local directory configuration.", err=True)
+        raise typer.Exit(code=1)
+    uvicorn.run(
+        api,
+        host="127.0.0.1",
+        port=port,
+        workers=1,
+        proxy_headers=False,
+        access_log=False,
+        ws="none",
+        server_header=False,
+    )
 
 
 def main() -> None:

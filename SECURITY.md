@@ -30,6 +30,6 @@ deployment.
 
 Use synthetic data in an isolated, unprivileged environment without
 credentials or sensitive mounts.
-The API has no authentication and accepts filesystem paths for reads and
-writes. Bind only to loopback on a trusted single-user system, never forward
-the port and stop the server after use. See [known limitations](docs/limitations.md).
+Use the [local launcher](README.md#optional-local-dashboard) with a private
+bearer token and separate operator-controlled directories. Never forward
+the loopback port. Stop the server after use. See [known limitations](docs/limitations.md).

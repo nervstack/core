@@ -70,6 +70,8 @@ packages = ["src/nervstack"]
 include = [
     "/src/nervstack/**/*.py",
     "/src/nervstack/dashboard/index.html",
+    "/src/nervstack/dashboard/dashboard.js",
+    "/src/nervstack/dashboard/dashboard.css",
     "/src/nervstack/demo/sample_infra/main.tf",
     "/tests/**/*.py",
     "/deploy/aws-readonly-audit-policy.json",

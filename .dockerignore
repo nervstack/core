@@ -1,4 +1,4 @@
-# Allow only the build metadata, Python sources and two runtime assets.
+# Allow only the build metadata, Python sources and runtime assets.
 **
 !pyproject.toml
 !README.md
@@ -6,6 +6,8 @@
 !NOTICE
 !src/nervstack/**/*.py
 !src/nervstack/dashboard/index.html
+!src/nervstack/dashboard/dashboard.js
+!src/nervstack/dashboard/dashboard.css
 !src/nervstack/demo/sample_infra/main.tf
 
 # Keep nested tool environments and private directories out even if they contain Python.

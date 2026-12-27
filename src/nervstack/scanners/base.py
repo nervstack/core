@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from typing import Any, ParamSpec, TypeVar
 
 from botocore.client import BaseClient
@@ -20,6 +21,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from nervstack import aws_runtime
 from nervstack.aws_runtime import AWSReadOnlyViolation, ScanWarning
 from nervstack.config import Settings, get_settings
+from nervstack.paths import PathError, atomic_file, directory, read_text, regular_file, writable
 from nervstack.schemas import ResourceFinding, ResourceType
 
 logger = logging.getLogger(__name__)
@@ -154,6 +156,7 @@ class PricingCatalog:
         use_disk_cache: bool = True,
     ) -> None:
         self._cache_path = cache_path or (get_settings().data_dir / "pricing_cache.json")
+        self._cache_lock = Lock()
         self._ttl_seconds = ttl_seconds
         self._enable_live_api = enable_live_api
         self._use_disk_cache = use_disk_cache
@@ -162,23 +165,34 @@ class PricingCatalog:
         )
 
     def _load_disk_cache(self) -> dict[str, dict[str, float]]:
+        directory(self._cache_path.parent, private=True)
+        self._cache_path = regular_file(writable(self._cache_path))
         if not self._cache_path.exists():
             return {}
         try:
-            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.debug("Ignoring unreadable pricing cache at %s: %s", self._cache_path, exc)
-            return {}
+            raw = json.loads(read_text(self._cache_path, 8 * 1024 * 1024))
+            if not isinstance(raw, dict) or any(
+                not isinstance(item, dict)
+                or any(
+                    type(item.get(k)) not in (int, float)
+                    or not math.isfinite(item[k])
+                    or item[k] < 0
+                    for k in ("hourly_usd", "fetched_at")
+                )
+                for item in raw.values()
+            ):
+                raise PathError("Invalid pricing cache.")
+            return raw
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise PathError("Cannot read the pricing cache.") from exc
 
     def _persist_disk_cache(self) -> None:
         try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self._cache_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(self._memory_cache, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self._cache_path)
-        except OSError as exc:
-            logger.debug("Unable to persist pricing cache: %s", exc)
+            directory(self._cache_path.parent, private=True)
+            with atomic_file(self._cache_path) as stream:
+                stream.write(json.dumps(self._memory_cache, allow_nan=False).encode())
+        except (OSError, ValueError) as exc:
+            raise PathError("Cannot save the pricing cache.") from exc
 
     def _fetch_live_hourly_rate(
         self,
@@ -244,9 +258,10 @@ class PricingCatalog:
             if live_rate is not None
             else _fallback_hourly_rate(resource_type, normalized_tier)
         )
-        self._memory_cache[cache_key] = {"hourly_usd": resolved, "fetched_at": now}
-        if self._use_disk_cache:
-            self._persist_disk_cache()
+        with self._cache_lock:
+            self._memory_cache[cache_key] = {"hourly_usd": resolved, "fetched_at": now}
+            if self._use_disk_cache:
+                self._persist_disk_cache()
         return resolved
 
     def estimate_monthly_cost(
@@ -306,9 +321,10 @@ async def gather_scoped(*coros: Coroutine[Any, Any, T]) -> list[T]:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         # A concurrent regional failure must not turn a policy denial into a warning.
         if isinstance(error, Exception) and not isinstance(error, AWSReadOnlyViolation):
-            for outcome in outcomes:
-                if isinstance(outcome, AWSReadOnlyViolation):
-                    raise outcome from None
+            for fatal in (AWSReadOnlyViolation, PathError):
+                for outcome in outcomes:
+                    if isinstance(outcome, fatal):
+                        raise outcome from None
         raise
 
 
@@ -357,7 +373,9 @@ class AsyncScanRunner:
         merged: list[T] = []
         for (scope, _), outcome in zip(labeled_coros, outcomes, strict=True):
             if isinstance(outcome, BaseException):
-                if not isinstance(outcome, Exception) or isinstance(outcome, AWSReadOnlyViolation):
+                if not isinstance(outcome, Exception) or isinstance(
+                    outcome, (AWSReadOnlyViolation, PathError)
+                ):
                     raise outcome
                 code = (
                     str(outcome.response.get("Error", {}).get("Code", "ClientError"))

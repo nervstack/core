@@ -204,7 +204,8 @@ def test_workspace_links_cannot_escape_to_other_source(tmp_path: Path) -> None:
     external.write_bytes(original)
     (workspace / "main.tf").symlink_to(external)
     engine = TerraformPatchEngine(workspace)
-    assert engine.index_workspace() == []
+    with pytest.raises(TerraformPreviewError, match="links"):
+        engine.index_workspace()
     with pytest.raises(FileNotFoundError):
         engine.resolve_patch_file("../main.tf")
     assert external.read_bytes() == original

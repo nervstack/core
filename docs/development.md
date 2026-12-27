@@ -24,11 +24,11 @@ to `nervstack`. There is no alias. Old editable installs can leave an
 obsolete command and metadata pointing at the same checkout. Check
 `python -m pip list --editable` and `command -v nervstack`. Update Python
 callers to use `nervstack.policy.NervStackPolicy` in place of `ReaperPolicy`.
-Use `nervstack.api.server:app` for Uvicorn. The health service ID is
+Use `nervstack serve` for the dashboard. The health service ID is
 `nervstack`. Local containers now run as `nervstack` in `/home/nervstack`.
 
 Before starting a scan or opening the dashboard, back up your workspace
-and review these settings. The dashboard starts a synthetic scan on load.
+and review these settings.
 
 - **Environment.** Replace `CLOUDREAPER_` with `NERVSTACK_` in the shell
   and local `.env`. The old prefix is ignored. For example, use
@@ -48,12 +48,11 @@ and review these settings. The dashboard starts a synthetic scan on load.
   all writers and copy a cleanly closed database to a fresh directory as
   `nervstack.duckdb`. Run `nervstack report --data-dir PATH --json` there.
   Keep archived Parquet and cache files separate from new scans.
-- **Overrides and exports.** CLI `--data-dir` and API `data_dir` use the
-  selected directory directly for all three paths. Environment settings
-  `NERVSTACK_DATA_DIR`, `NERVSTACK_DUCKDB_PATH` and `NERVSTACK_PARQUET_DIR`
-  are independent. The dashboard exports to `nervstack_pr_dry_run_bundle/`.
-  Use fresh data and export directories. Reusing paths can replace matching
-  Parquet files, cached prices or review bundles.
+- **Overrides and exports.** `NERVSTACK_DATA_DIR` relocates all three paths.
+  Custom `NERVSTACK_DUCKDB_PATH` and `NERVSTACK_PARQUET_DIR` must stay
+  inside it. CLI `--data-dir` resets both to defaults under that directory.
+  Use a fresh private directory (0700 on POSIX). Existing permissions are
+  never repaired automatically. Export DDL as `.sql` or `.txt` outside storage.
 - **Generated text.** Athena DDL now defaults to `nervstack_finops`. Specify
   `--database` and `--bucket` for existing names. Terraform previews use
   `nervstack-` for schedule tags and lifecycle rule IDs. Review downstream
@@ -131,38 +130,48 @@ does not validate ownership, dependencies or safety. Never deploy the sample
 or generated bundle. Verify that the packaged example and any synthetic
 `--tf-dir` fixture remain byte-for-byte unchanged.
 
-### Preview client migration
-
-Remove `--apply` from CLI calls. Use `POST /api/patches/preview` in place of
-`POST /api/patches/apply` (now 404). Send options in the JSON body, for
-example `{"demo": true, "output_dir": "bundle"}`. Scan and preview POSTs
-reject query options and unknown fields with 422, including `apply` even
-when false. The preview response contains `scan_id`, `patch_count` and
-`patches`. Include a cached `scan_id` and the original `tf_dir` if used
-to preview again without another scan.
-
 ## Private API and Docker
 
-**Development prototype only. Not approved for production infrastructure.**
-The API accepts caller-selected paths and can write files without authentication.
-Use only a trusted, isolated development environment. Run one scan at a time
-because Moto temporarily changes process-wide AWS settings. Keep credentials,
-customer files and private volumes out of the container. Do not publish ports,
-use host networking or bind to a public interface. API access controls remain
-future work.
+Follow the [startup steps](../README.md#optional-local-dashboard).
+`nervstack serve [--port 8000]` binds one worker to 127.0.0.1. Use that
+address or localhost with the selected port. Browsers must use the same
+origin. Non-browser clients may omit Origin. Send `Authorization: Bearer <token>`
+on every `/api/` request. Use a fresh `secrets.token_urlsafe(32)` value.
+The server reads process environment only at startup. Keep the working
+directory and its policy under operator control.
 
-Overlapping AWS collection in one process returns HTTP 409. A read-only
-policy violation returns HTTP 403 and stops the scan. Neither error should
-be treated as a successful report.
+- `NERVSTACK_TF_DIR` selects an existing workspace. The default is the packaged
+  demo. Indexing skips hidden and dependency directories and reads only
+  `.tf` files (512 files, 2 MiB each, 16 MiB total, 10,000 entries, depth 32).
+  Policy YAML is limited to 256 KiB without aliases.
+- `NERVSTACK_DATA_DIR` defaults to `data/nervstack`. API storage uses
+  subdirectories by mode and workspace identity, separate from CLI history.
+  `NERVSTACK_EXPORT_DIR` defaults to `nervstack_pr_dry_run_bundle`. Use
+  three disjoint roots without links.
+- POST JSON to `/api/scans` with `{}` for a demo. Optional fields are
+  `regions`, `lookback_days`, `demo` and `export`. Live API access requires
+  `NERVSTACK_API_ALLOW_LIVE=true`, an explicit non-demo workspace and
+  `demo: false`. Development tests must stay offline.
+- POST `{"scan_id":"<id>","export":true}` to `/api/patches/preview` for a
+  bundle. Omit `export` to preview only. Match the scan mode. The last 16
+  scans are cached in creation order. Missing IDs return 422 and unavailable
+  IDs return 404, including after restart. No preview starts a scan.
+- GET `/api/scans` or `/api/scans/{scan_id}` for history and detail. Only
+  `limit` and `demo=true|false` are accepted. Remove `tf_dir`, `data_dir`,
+  `output_dir` and `apply` from clients. Unknown fields and POST query options
+  return 422. The apply route and CLI flag are gone.
 
-For a local smoke test start `uvicorn nervstack.api.server:app --host 127.0.0.1 --port 8000`
-in the activated environment. From another terminal request `curl -fsS http://127.0.0.1:8000/health`
-and `curl -fsS http://127.0.0.1:8000/`. Expect a JSON status of `ok` and dashboard HTML.
-Stop the process after checking. The Docker equivalent uses container loopback only.
+Check `/health` and the dashboard, then verify a missing token returns 401
+without creating data. Policy denials return 403 and overlapping operations
+can return 409. Keep the development container offline with no customer
+mounts, AWS credentials, host networking or published ports.
 
 ```sh
 docker build -t nervstack:dev .
-id=$(docker run --detach --network none nervstack:dev)
+NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+export NERVSTACK_API_TOKEN
+id=$(docker run --detach --network none --env NERVSTACK_API_TOKEN nervstack:dev)
+unset NERVSTACK_API_TOKEN
 docker logs "$id"
 # After Uvicorn reports startup complete
 docker exec "$id" id -u

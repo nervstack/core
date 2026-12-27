@@ -10,8 +10,8 @@ and preview Terraform changes. No hosted service is required.
 > **Development preview · Use synthetic data in an isolated environment.**
 > Short or missing histories can lead to unsafe conclusions. Findings never
 > authorize production changes. Generated Terraform can request destruction,
-> even when it parses successfully. The API allows unauthenticated filesystem
-> writes. Keep it private. Read the [limitations](docs/limitations.md).
+> even when it parses successfully. Keep the authenticated API on loopback
+> in a private environment. Read the [limitations](docs/limitations.md).
 
 [Quick start](#quick-start) · [Architecture](#architecture) ·
 [Development](docs/development.md) · [Roadmap](docs/roadmap.md) ·
@@ -82,15 +82,24 @@ invented resources. No customer savings were measured.
 
 ### Optional local dashboard
 
-Only on a trusted, isolated single-user machine without sensitive files,
-run this from the same temporary directory with the environment active.
+Use a trusted single-user machine and a fresh private directory. In a private
+POSIX terminal with tracing and recording off, generate a fresh token and copy
+it from the terminal into the dashboard. Keep it out of URLs, files and logs.
 
 ```sh
-uvicorn nervstack.api.server:app --host 127.0.0.1 --port 8000
+cd "$(mktemp -d)" || exit 1
+NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+export NERVSTACK_API_TOKEN
+printf '%s\n' "$NERVSTACK_API_TOKEN" >/dev/tty
+nervstack serve
+unset NERVSTACK_API_TOKEN
 ```
 
-Open [the dashboard](http://127.0.0.1:8000/) to start a new synthetic scan.
-Run one scan at a time. Never forward or publish the port. Stop with Ctrl+C.
+Open [the dashboard](http://127.0.0.1:8000/), enter the token and choose
+**Run Synthetic Demo**. The page keeps the token in memory. Stop the server
+with Ctrl+C. Never forward or publish the port. See the
+[local API contract](docs/development.md#private-api-and-docker) for directories,
+authentication and preview requests.
 
 ## Architecture
 

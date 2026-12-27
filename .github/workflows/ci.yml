@@ -37,7 +37,7 @@ jobs:
           nervstack --help
           nervstack scan --demo --output-dir bundle
           python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
-          python -c 'from nervstack.api.server import app, dashboard; assert b"runScan(" in dashboard().body'
+          python -c 'from nervstack.api.server import dashboard, script, stylesheet; assert b"/dashboard.js" in dashboard().body and b"runScan(" in script().body and stylesheet().body'
 
   container:
     runs-on: ubuntu-latest
@@ -46,7 +46,9 @@ jobs:
       - run: docker build -t nervstack:ci .
       - name: Check private startup, packaged dashboard and offline demo
         run: |
-          id=$(docker run --detach --network none nervstack:ci)
+          NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          export NERVSTACK_API_TOKEN
+          id=$(docker run --detach --network none --env NERVSTACK_API_TOKEN nervstack:ci)
           trap 'docker logs "$id"; docker rm -f "$id"' EXIT
           test "$(docker exec "$id" id -u)" != 0
           docker exec "$id" python -c '
@@ -60,5 +62,7 @@ jobs:
                   time.sleep(1)
           else:
               raise SystemExit("Health check timed out")
-          assert b"runScan(" in urlopen("http://127.0.0.1:8000/", timeout=2).read()'
+          assert b"/dashboard.js" in urlopen("http://127.0.0.1:8000/", timeout=2).read()
+          assert b"runScan(" in urlopen("http://127.0.0.1:8000/dashboard.js", timeout=2).read()
+          assert b":root" in urlopen("http://127.0.0.1:8000/dashboard.css", timeout=2).read()'
           docker exec "$id" nervstack scan --demo

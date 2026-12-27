@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,11 +12,21 @@ from typing import Any, Self
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from nervstack.config import Settings, get_settings
+from nervstack.paths import (
+    PathError,
+    atomic_file,
+    directory,
+    make_directory,
+    regular_file,
+    separate,
+    writable,
+)
 from nervstack.schemas import MetricSeries, ScanReport
 
-_SAFE_SCAN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SCAN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 SCANS_ARROW_SCHEMA = pa.schema(
     [
@@ -77,9 +88,70 @@ VERDICTS_ARROW_SCHEMA = pa.schema(
 def _validate_scan_id(scan_id: str) -> str:
     """Reject scan IDs containing quotes or SQL/path metacharacters."""
     if not _SAFE_SCAN_ID_RE.fullmatch(scan_id):
-        msg = f"Invalid scan_id '{scan_id}': only [A-Za-z0-9._-] characters are allowed"
+        msg = "Invalid scan_id"
         raise ValueError(msg)
     return scan_id
+
+
+def validate_storage(settings: Settings) -> tuple[Path, Path, Path]:
+    """Preflight application paths without creating a database or touching AWS."""
+    root = directory(writable(settings.data_dir), private=True)
+    db = regular_file(writable(settings.duckdb_path))
+    directory(db.parent, output=True)
+    lake = directory(writable(settings.parquet_dir), output=True)
+    if (
+        not db.is_relative_to(root)
+        or db.suffix.lower() != ".duckdb"
+        or not lake.is_relative_to(root)
+        or lake == root
+    ):
+        raise PathError("Choose a .duckdb file and lake inside the private data directory.")
+    cache = root / "pricing_cache.json"
+    separate(cache, db)
+    separate(cache, lake)
+    if not settings.demo_mode:
+        regular_file(cache)
+    for suffix in ("", ".wal", ".wal.tmp", ".tmp", ".wal.checkpoint"):
+        path = db.with_name(db.name + suffix)
+        separate(path, lake)
+        if suffix == ".tmp":
+            # DuckDB spilling is disabled. Never reuse a pre-existing spill tree.
+            if directory(path).exists():
+                raise PathError("Remove stale DuckDB temporary storage before use.")
+        else:
+            regular_file(path)
+    for name in ("findings", "metrics"):
+        directory(lake / name, output=True)
+    return root, db, lake
+
+
+def validate_partitions(lake: Path) -> None:
+    """Check the managed Hive layout before starting AWS work."""
+    pending = [
+        (lake / "findings", ("scan_date=", "region=")),
+        (lake / "metrics", ("metric_name=",)),
+    ]
+    count = 0
+    while pending:
+        root, prefixes = pending.pop()
+        if not directory(root, output=True).exists():
+            continue
+        if not prefixes:
+            regular_file(root / "data_0.parquet")
+            continue
+        with os.scandir(root) as entries:
+            for entry in entries:
+                count += 1
+                if count > 100_000:
+                    raise PathError("Too many local partitions.")
+                if entry.name.startswith(prefixes[0]):
+                    pending.append((root / entry.name, prefixes[1:]))
+
+
+def _partition(value: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", value):
+        raise PathError("Invalid Parquet partition value.")
+    return value
 
 
 class FinOpsLakehouse:
@@ -87,11 +159,22 @@ class FinOpsLakehouse:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.duckdb_path: Path = self.settings.duckdb_path
-        self.parquet_dir: Path = self.settings.parquet_dir
-        self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = duckdb.connect(str(self.duckdb_path))
-        self.initialize_schema()
+        _, self.duckdb_path, self.parquet_dir = validate_storage(self.settings)
+        make_directory(self.duckdb_path.parent)
+        wal = self.duckdb_path.with_name(self.duckdb_path.name + ".wal")
+        new_files = [path for path in (self.duckdb_path, wal) if not path.exists()]
+        self._conn = duckdb.connect(
+            str(self.duckdb_path), config={"enable_external_access": False, "temp_directory": ""}
+        )
+        try:
+            self.initialize_schema()
+            if os.name == "posix":
+                for path in new_files:
+                    if regular_file(path).exists():
+                        path.chmod(0o600)
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> Self:
         return self
@@ -197,6 +280,8 @@ class FinOpsLakehouse:
 
     def _upsert_arrow_table(self, target_table: str, arrow_table: pa.Table) -> int:
         """Register a PyArrow Table zero-copy in DuckDB and upsert into target_table."""
+        if target_table not in {"scans", "findings", "metrics", "verdicts"}:
+            raise ValueError("Invalid ingestion table.")
         if arrow_table.num_rows == 0:
             return 0
         staging_view = f"_staging_{target_table}"
@@ -239,7 +324,7 @@ class FinOpsLakehouse:
                 "resource_id": f.resource_id,
                 "cloud_provider": f.cloud_provider,
                 "resource_type": f.resource_type.value,
-                "region": f.region,
+                "region": _partition(f.region),
                 "scan_date": scan_date,
                 "name": f.name,
                 "instance_type_or_tier": f.instance_type_or_tier,
@@ -278,7 +363,7 @@ class FinOpsLakehouse:
                         {
                             "scan_id": scan_id,
                             "resource_id": series.resource_id,
-                            "metric_name": series.metric_name,
+                            "metric_name": _partition(series.metric_name),
                             "unit": series.unit,
                             "ts": ts,
                             "val": float(val),
@@ -327,43 +412,46 @@ class FinOpsLakehouse:
 
     def export_parquet_lake(self, scan_id: str) -> dict[str, Path]:
         """Export findings and metrics to ZSTD-compressed Hive-partitioned Parquet files."""
-        validated_id = _validate_scan_id(scan_id)
-        findings_out = self.parquet_dir / "findings"
-        metrics_out = self.parquet_dir / "metrics"
-        findings_out.mkdir(parents=True, exist_ok=True)
-        metrics_out.mkdir(parents=True, exist_ok=True)
-
-        findings_count = self._conn.execute(
-            "SELECT COUNT(*) FROM findings WHERE scan_id = ?", [validated_id]
-        ).fetchone()
-        if findings_count and findings_count[0] > 0:
-            safe_findings_dir = str(findings_out.resolve()).replace("'", "''")
-            self._conn.execute(
-                f"""
-                COPY (
-                    SELECT * FROM findings WHERE scan_id = '{validated_id}'
-                ) TO '{safe_findings_dir}'
-                (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (scan_date, region),
-                 OVERWRITE_OR_IGNORE 1)
-                """  # noqa: S608
+        scan_id = _validate_scan_id(scan_id)
+        validate_storage(self.settings)
+        roots = {name: self.parquet_dir / name for name in ("findings", "metrics")}
+        # Keep SQL independent of filenames and bind all partition values. Preflight
+        # both sets of outputs before replacing any previous partition.
+        outputs: list[tuple[Path, str, list[str]]] = []
+        for day, region in self._conn.execute(
+            "SELECT DISTINCT scan_date, region FROM findings WHERE scan_id = ?", [scan_id]
+        ).fetchall():
+            dest = (
+                roots["findings"] / f"scan_date={_partition(day)}" / f"region={_partition(region)}"
             )
-
-        metrics_count = self._conn.execute(
-            "SELECT COUNT(*) FROM metrics WHERE scan_id = ?", [validated_id]
-        ).fetchone()
-        if metrics_count and metrics_count[0] > 0:
-            safe_metrics_dir = str(metrics_out.resolve()).replace("'", "''")
-            self._conn.execute(
-                f"""
-                COPY (
-                    SELECT * FROM metrics WHERE scan_id = '{validated_id}'
-                ) TO '{safe_metrics_dir}'
-                (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (metric_name),
-                 OVERWRITE_OR_IGNORE 1)
-                """  # noqa: S608
+            outputs.append(
+                (
+                    regular_file(writable(dest / "data_0.parquet")),
+                    "SELECT * EXCLUDE (scan_date, region) FROM findings "
+                    "WHERE scan_id = ? AND scan_date = ? AND region = ?",
+                    [scan_id, day, region],
+                )
             )
-
-        return {"findings": findings_out, "metrics": metrics_out}
+        for (name,) in self._conn.execute(
+            "SELECT DISTINCT metric_name FROM metrics WHERE scan_id = ?", [scan_id]
+        ).fetchall():
+            dest = roots["metrics"] / f"metric_name={_partition(name)}"
+            outputs.append(
+                (
+                    regular_file(writable(dest / "data_0.parquet")),
+                    "SELECT * EXCLUDE (metric_name) FROM metrics "
+                    "WHERE scan_id = ? AND metric_name = ?",
+                    [scan_id, name],
+                )
+            )
+        for root in roots.values():
+            make_directory(root)
+        for path, query, params in outputs:
+            with self._conn.sql(query, params=params).arrow() as batches, atomic_file(path) as file:
+                with pq.ParquetWriter(file, batches.schema, compression="zstd") as writer:
+                    for batch in batches:
+                        writer.write_batch(batch)
+        return roots
 
     def _resolve_target_scan_id(self, scan_id: str | None) -> str | None:
         if scan_id is not None:
@@ -457,7 +545,18 @@ class FinOpsLakehouse:
             for row in rows
         ]
 
-    def get_scan_trend(self, limit: int = 30) -> list[dict[str, Any]]:
+    def has_scan(self, scan_id: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM scans WHERE scan_id = ? AND account_mode = ?",
+                [_validate_scan_id(scan_id), "demo" if self.settings.demo_mode else "live"],
+            ).fetchone()
+            is not None
+        )
+
+    def get_scan_trend(
+        self, limit: int = 30, *, account_mode: str | None = None
+    ) -> list[dict[str, Any]]:
         """Return chronological historical scan totals for trend visualization."""
         rows = self._conn.execute(
             """
@@ -468,11 +567,12 @@ class FinOpsLakehouse:
                 total_monthly_spend_usd,
                 total_potential_savings_usd
             FROM (
-                SELECT * FROM scans ORDER BY started_at DESC LIMIT ?
+                SELECT * FROM scans WHERE (? IS NULL OR account_mode = ?)
+                ORDER BY started_at DESC LIMIT ?
             ) recent
             ORDER BY started_at ASC
             """,
-            [limit],
+            [account_mode, account_mode, limit],
         ).fetchall()
 
         return [
@@ -492,19 +592,13 @@ class FinOpsLakehouse:
         if not target_id:
             return []
 
-        cols = [
-            str(r[1])
-            for r in self._conn.execute("PRAGMA table_info('terraform_patches')").fetchall()
-        ]
-        if not cols:
-            return []
-
-        select_cols = [c for c in cols if c != "scan_id"]
-        query = (
-            f"SELECT {', '.join(select_cols)} FROM terraform_patches "  # noqa: S608
-            "WHERE scan_id = ? ORDER BY monthly_savings_usd DESC, resource_block ASC"
+        cursor = self._conn.execute(
+            "SELECT * EXCLUDE (scan_id) FROM terraform_patches "
+            "WHERE scan_id = ? ORDER BY monthly_savings_usd DESC, resource_block ASC",
+            [target_id],
         )
-        rows = self._conn.execute(query, [target_id]).fetchall()
+        select_cols = [column[0] for column in cursor.description]
+        rows = cursor.fetchall()
         results: list[dict[str, Any]] = []
         for row in rows:
             item = dict(zip(select_cols, row, strict=True))
@@ -559,7 +653,16 @@ class FinOpsLakehouse:
         database_name: str = "nervstack_finops",
     ) -> str:
         """Generate AWS Athena DDL for querying the Hive-partitioned Parquet lake on S3."""
-        bucket = s3_bucket or self.settings.s3_lake_bucket or "your-nervstack-finops-lake"
+        return self.athena_ddl(s3_bucket or self.settings.s3_lake_bucket, database_name)
+
+    @staticmethod
+    def athena_ddl(s3_bucket: str | None, database_name: str) -> str:
+        """Render text without opening a database."""
+        bucket = s3_bucket or "your-nervstack-finops-lake"
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) or not re.fullmatch(
+            r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", database_name
+        ):
+            raise ValueError("Invalid S3 bucket or database name.")
         return f"""CREATE DATABASE IF NOT EXISTS {database_name};
 
 CREATE EXTERNAL TABLE IF NOT EXISTS {database_name}.findings (

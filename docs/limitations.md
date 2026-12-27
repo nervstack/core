@@ -36,21 +36,26 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   feasibility remain unverified. Removal proposals can specify `destroy = true`.
   `rollback_steps` offers review guidance. Reverting text cannot restore
   deleted resources. Never deploy a generated bundle.
-- **Exports.** Bundle and SQL exports reject Terraform file extensions,
-  symbolic links and hard-linked files at the destination. All bundle members
-  are checked before writing. Existing regular files can be replaced, and
-  an I/O failure during replacement can leave a mixed bundle. Use separate,
-  trusted directories. Parent paths, concurrent filesystem changes and
-  storage paths are outside these checks. CR-005.
-- **API and storage.** Unauthenticated callers can choose workspace, data
-  and export paths, request scans and write files accessible to the process.
-  Reports can contain resource names, tags and configuration. Restrict
-  filesystem access and keep ports private. CR-005.
+- **Local files.** Keep read-only workspaces, private data and exports separate.
+  Links, redirects and non-regular targets are rejected. Use operator-owned
+  directories on a trusted local filesystem. New directories and staged files
+  request POSIX modes 0700 and 0600. DuckDB creates files inside private
+  storage and controls its own transient files. On other platforms enforce
+  equivalent privacy with OS permissions. Existing permissions are preserved.
+  Path checks and later opens can race, including in DuckDB. No protection
+  against administrators, malicious same-user processes or a compromised OS.
+- **Exports.** Reports and diffs can contain sensitive configuration. Review as
+  untrusted text. Reusing destinations can replace partitions or artifacts.
+  A late failure can leave a partially refreshed bundle or lake.
+- **API.** One operator, one worker and one local machine. Anyone with the
+  token can read reports and request enabled operations. No TLS, tenant
+  isolation, proxies or shared storage. Never run concurrent CLI or server
+  processes against the same files.
 - **Demo isolation.** Moto temporarily changes process-wide AWS configuration
   and transport. The scan lock covers NervStack's shared scan path and live
   doctor check. Unrelated SDK clients, direct library calls and other processes
   are outside that lock. Synthetic identities prove nothing about live access.
-  Run one scan at a time in an isolated process and directory. CR-005.
+  Run one scan at a time in an isolated process and directory.
 
 ## Estimates and reproducibility
 

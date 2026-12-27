@@ -26,9 +26,9 @@ pushes under explicit maintainer control.
 ## Entry points and scope
 
 Typer in `cli.py` and FastAPI in `api/server.py` both call `_execute_scan`.
-`config.py` reads `NERVSTACK_` settings from the environment and local `.env`.
+`config.py` reads `NERVSTACK_` environment settings. CLI jobs also read local `.env`.
 See the [migration guide](development.md#migration-to-nervstack) for data and policy paths.
-Command options and API requests supply overrides. `schemas.py` defines the
+Only operators select filesystem locations. `schemas.py` defines the
 findings, time series, verdicts, patches and scan report passed between stages.
 
 The CLI defaults to live access for scans. In demo mode, `demo/seed_moto.py`
@@ -190,12 +190,12 @@ bundle contains `patches.json`, `remediation.patch` and `PR_SUMMARY.md`.
 `storage/lakehouse.py` ingests scan metadata, findings, metrics, verdicts
 and patches into DuckDB via PyArrow and exports findings and metrics to
 Parquet. CLI reports query DuckDB for service totals, ranked findings and
-trends. FastAPI caches reports in memory. `POST /api/patches/preview`
-renders cached proposals against the selected workspace. An absent or
-uncached scan ID starts a new scan. A scan can persist before export fails.
+trends. The local API separates history by mode and workspace directory
+identity. Its process lock covers scans, history, previews and exports.
+Synchronous analysis and file I/O can delay requests. A scan can persist
+before export fails.
 
-The bundled `dashboard/index.html` calls FastAPI and starts a demo on load.
-Local storage avoids a hosted service, but synchronous analysis and file I/O
-can block API requests. The process shares AWS settings and filesystem
-permissions across requests. There is no authentication or tenant isolation.
-See [limitations](limitations.md) before using the API or interpreting a diff.
+The dashboard waits for a token and an explicit demo request. The server
+checks Host, Origin and authorization before parsing API options. Previews
+require an existing cached scan. See the [contract](development.md#private-api-and-docker)
+and [limitations](limitations.md) before interpreting a diff.

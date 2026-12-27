@@ -4,77 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NervStack — FinOps &amp; Terraform Remediation Console</title>
-  <style>
-    :root {
-      --bg: #0b101b;
-      --panel: #121a2b;
-      --panel-2: #182238;
-      --border: #253452;
-      --text: #e6edf7;
-      --muted: #8fa1bf;
-      --accent: #38bdf8;
-      --green: #22c55e;
-      --amber: #f59e0b;
-      --red: #ef4444;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-      padding: 24px;
-    }
-    .container { max-width: 1280px; margin: 0 auto; }
-    header {
-      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 16px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
-    }
-    .brand h1 { font-size: 1.5rem; letter-spacing: -0.02em; }
-    .brand p { color: var(--muted); font-size: 0.9rem; }
-    .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    button {
-      background: var(--accent); color: #06101a; border: none; border-radius: 8px;
-      padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 0.9rem;
-    }
-    button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
-    button:hover { opacity: 0.92; }
-    .grid-kpis {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 16px; margin-bottom: 24px;
-    }
-    .card {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
-    }
-    .card .label { color: var(--muted); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.05em; }
-    .card .value { font-size: 1.7rem; font-weight: 700; margin-top: 6px; }
-    .card .value.green { color: var(--green); }
-    .main-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; }
-    @media (max-width: 960px) { .main-grid { grid-template-columns: 1fr; } }
-    h2 { font-size: 1.05rem; margin-bottom: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
-    .right { text-align: right; }
-    .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
-      background: var(--panel-2); border: 1px solid var(--border);
-    }
-    .badge.zombie { color: var(--red); border-color: rgba(239, 68, 68, 0.4); }
-    .badge.batch { color: var(--amber); border-color: rgba(245, 158, 11, 0.4); }
-    .badge.healthy { color: var(--green); border-color: rgba(34, 197, 94, 0.4); }
-    pre {
-      background: #070b14; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; overflow-x: auto; font-size: 0.78rem; max-height: 360px; color: #cbd5e1;
-      margin-top: 10px;
-    }
-    .patch-item {
-      padding: 10px; border: 1px solid var(--border); border-radius: 8px;
-      margin-bottom: 10px; cursor: pointer; background: var(--panel-2);
-    }
-    .patch-item.active { border-color: var(--accent); }
-    .status { font-size: 0.85rem; color: var(--muted); }
-  </style>
+  <link rel="stylesheet" href="/dashboard.css" />
+  <script src="/dashboard.js" defer></script>
 </head>
 <body>
   <div class="container">
@@ -84,9 +15,11 @@
         <p>Proof before delete. Synthetic AWS demo · Estimated savings and Terraform previews</p>
       </div>
       <div class="controls">
-        <span class="status" id="status-text">Ready</span>
-        <button id="btn-scan" onclick="runScan(true)">Run Synthetic Demo</button>
-        <button class="secondary" id="btn-pr" onclick="exportBundle()">Export PR Bundle</button>
+        <span class="status" id="status-text" role="status">Enter the local API token.</span>
+        <input id="token" type="password" autocomplete="off" spellcheck="false"
+               aria-label="Local API token" placeholder="Local API token" />
+        <button id="btn-scan" disabled>Run Synthetic Demo</button>
+        <button class="secondary" id="btn-pr" disabled>Export PR Bundle</button>
       </div>
     </header>
 
@@ -105,7 +38,7 @@
       </div>
       <div class="card">
         <div class="label">Active Scan ID</div>
-        <div class="value" style="font-size:1.15rem;margin-top:10px" id="kpi-scan-id">—</div>
+        <div class="value" id="kpi-scan-id">—</div>
       </div>
     </section>
 
@@ -134,105 +67,5 @@
     </section>
   </div>
 
-  <script>
-    let currentScanId = null;
-    let currentPatches = [];
-
-    const fmtUsd = (n) => `$${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-
-    function patternBadgeClass(pattern) {
-      if (pattern === "zombie" || pattern === "idle_waste") return "badge zombie";
-      if (pattern === "periodic_batch") return "badge batch";
-      return "badge healthy";
-    }
-
-    function renderScan(data) {
-      currentScanId = data.scan_id;
-      currentPatches = data.patches || [];
-      document.getElementById("kpi-spend").textContent = fmtUsd(data.total_monthly_spend_usd);
-      document.getElementById("kpi-savings").textContent = fmtUsd(data.total_potential_savings_usd);
-      document.getElementById("kpi-patches").textContent = String(currentPatches.length);
-      document.getElementById("kpi-scan-id").textContent = data.scan_id || "—";
-
-      const tbody = document.getElementById("findings-body");
-      tbody.innerHTML = "";
-      for (const row of (data.offenders || [])) {
-        const tr = document.createElement("tr");
-        const pat = row.workload_pattern || "unknown";
-        tr.innerHTML = `
-          <td><strong>${row.name || row.resource_id}</strong><br><span style="color:#8fa1bf;font-size:0.75rem">${row.region}</span></td>
-          <td>${row.resource_type}</td>
-          <td><span class="${patternBadgeClass(pat)}">${pat}</span></td>
-          <td><code>${row.recommended_action || "no_action"}</code></td>
-          <td class="right" style="color:#22c55e;font-weight:600">${fmtUsd(row.estimated_monthly_savings_usd)}</td>
-        `;
-        tbody.appendChild(tr);
-      }
-
-      const patchList = document.getElementById("patch-list");
-      patchList.innerHTML = "";
-      const diffViewer = document.getElementById("diff-viewer");
-      if (currentPatches.length === 0) {
-        diffViewer.textContent = "No Terraform patches generated for this scan.";
-        return;
-      }
-
-      currentPatches.forEach((p, idx) => {
-        const div = document.createElement("div");
-        div.className = "patch-item" + (idx === 0 ? " active" : "");
-        div.innerHTML = `<strong>${p.resource_block}</strong> — <code>${p.action_type}</code> <span style="color:#22c55e;float:right">${fmtUsd(p.monthly_savings_usd)}/mo</span>`;
-        div.onclick = () => {
-          document.querySelectorAll(".patch-item").forEach((el) => el.classList.remove("active"));
-          div.classList.add("active");
-          diffViewer.textContent = p.unified_diff || p.proposed_hcl;
-        };
-        patchList.appendChild(div);
-      });
-      diffViewer.textContent = currentPatches[0].unified_diff || currentPatches[0].proposed_hcl;
-    }
-
-    async function runScan(demo = true) {
-      document.getElementById("status-text").textContent = "Analyzing synthetic AWS data...";
-      const res = await fetch("/api/scans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ demo, lookback_days: 14 }),
-      });
-      const data = await res.json();
-      renderScan(data);
-      document.getElementById("status-text").textContent = `Completed ${data.account_mode} scan ${data.scan_id}`;
-    }
-
-    async function exportBundle() {
-      const status = document.getElementById("status-text");
-      if (!currentScanId) {
-        status.textContent = "Complete a scan before exporting a bundle.";
-        return;
-      }
-      status.textContent = "Exporting review bundle...";
-      try {
-        const res = await fetch("/api/patches/preview", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            scan_id: currentScanId,
-            demo: true,
-            output_dir: "nervstack_pr_dry_run_bundle",
-          }),
-        });
-        if (!res.ok) {
-          status.textContent = `Bundle export failed (HTTP ${res.status}). Check the workspace and output directory.`;
-          return;
-        }
-        const data = await res.json();
-        if (!Number.isInteger(data.patch_count)) throw new Error("Invalid preview response");
-        status.textContent = `Exported ${data.patch_count} proposals to nervstack_pr_dry_run_bundle/`;
-      } catch {
-        status.textContent = "Bundle export failed. Check the local API connection and response.";
-      }
-    }
-
-    runScan(true);
-  </script>
 </body>
 </html>
