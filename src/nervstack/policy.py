@@ -1,4 +1,4 @@
-"""Declarative .cloudreaper.yaml blast-radius and tag protection policy engine."""
+"""Declarative .nervstack.yaml blast-radius and tag protection policy engine."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
-from cloudreaper.schemas import ActionType, MLVerdict, ResourceFinding
+from nervstack.schemas import ActionType, MLVerdict, ResourceFinding
 
 DEFAULT_POLICY_YAML = """\
 version: 1
 organization: InfraNerv
 excluded_tags:
+  NervStackIgnore: ["true", "1", "yes"]
   ReaperIgnore: ["true", "1", "yes"]
   DisasterRecovery: ["true", "warm-standby"]
 protected_environments:
@@ -35,7 +36,7 @@ class BlastRadiusLimits(BaseModel):
     max_patches_per_run: int = Field(default=25, ge=1)
 
 
-class ReaperPolicy(BaseModel):
+class NervStackPolicy(BaseModel):
     version: int = 1
     organization: str = "InfraNerv"
     excluded_tags: dict[str, list[str]] = Field(default_factory=dict)
@@ -45,8 +46,11 @@ class ReaperPolicy(BaseModel):
     blast_radius: BlastRadiusLimits = Field(default_factory=BlastRadiusLimits)
 
     @classmethod
-    def load(cls, path: Path | None = None) -> ReaperPolicy:
-        target = path or Path(".cloudreaper.yaml")
+    def load(cls, path: Path | None = None) -> NervStackPolicy:
+        target = path or Path(".nervstack.yaml")
+        if path is None and not target.exists():
+            # Keep existing exclusions active until the workspace policy is migrated.
+            target = Path(".cloudreaper.yaml")
         raw_text = target.read_text(encoding="utf-8") if target.exists() else DEFAULT_POLICY_YAML
         data: dict[str, Any] = yaml.safe_load(raw_text) or {}
         return cls.model_validate(data)
@@ -55,7 +59,7 @@ class ReaperPolicy(BaseModel):
 def enforce_policy_guardrails(
     findings: list[ResourceFinding],
     verdicts: list[MLVerdict],
-    policy: ReaperPolicy,
+    policy: NervStackPolicy,
 ) -> tuple[list[ResourceFinding], list[MLVerdict], list[str]]:
     """Block/downgrade verdicts violating tag, environment, or blast-radius guardrails."""
     by_id = {f.resource_id: f for f in findings}

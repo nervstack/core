@@ -7,16 +7,16 @@ from pathlib import Path
 
 import hcl2
 
-from cloudreaper.config import Settings
-from cloudreaper.demo import SAMPLE_INFRA
-from cloudreaper.demo.seed_moto import synthetic_aws
-from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
-from cloudreaper.ml.detector import WorkloadDetector
-from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
-from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
-from cloudreaper.scanners.network_s3 import NetworkS3Scanner
-from cloudreaper.scanners.rds import RDSScanner
-from cloudreaper.schemas import (
+from nervstack.config import Settings
+from nervstack.demo import SAMPLE_INFRA
+from nervstack.demo.seed_moto import synthetic_aws
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
+from nervstack.scanners.ec2_ebs import EC2EBSScanner
+from nervstack.scanners.network_s3 import NetworkS3Scanner
+from nervstack.scanners.rds import RDSScanner
+from nervstack.schemas import (
     ActionType,
     MLVerdict,
     ResourceFinding,
@@ -57,7 +57,7 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
     batch_patch = by_addr["aws_instance.sunday_billing_batch"]
     assert batch_patch.action_type == ActionType.SCHEDULE_STOP
     assert batch_patch.risk_level == RiskLevel.LOW
-    assert 'AutoSchedule = "cloudreaper-sunday-batch"' in batch_patch.proposed_hcl
+    assert 'AutoSchedule = "nervstack-sunday-batch"' in batch_patch.proposed_hcl
     assert "aws_cloudwatch_event_rule" in batch_patch.proposed_hcl
     assert "removed {" not in batch_patch.proposed_hcl
 
@@ -94,7 +94,7 @@ resource "aws_instance" "app_api" {
 }
 
 resource "aws_s3_bucket" "data_lake" {
-  bucket = "infranerv-raw-telemetry-2026"
+  bucket = "nervstack-raw-telemetry-2026"
 }
 """.strip()
         + "\n",
@@ -112,10 +112,10 @@ resource "aws_s3_bucket" "data_lake" {
             estimated_monthly_savings_usd=140.16,
         ),
         ResourceFinding(
-            resource_id="infranerv-raw-telemetry-2026",
+            resource_id="nervstack-raw-telemetry-2026",
             resource_type=ResourceType.S3_BUCKET,
             region="us-east-1",
-            name="infranerv-raw-telemetry-2026",
+            name="nervstack-raw-telemetry-2026",
             monthly_cost_usd=45.0,
             estimated_monthly_savings_usd=45.0,
         ),
@@ -129,7 +129,7 @@ resource "aws_s3_bucket" "data_lake" {
             rationale="Steady 11% CPU utilization.",
         ),
         MLVerdict(
-            resource_id="infranerv-raw-telemetry-2026",
+            resource_id="nervstack-raw-telemetry-2026",
             workload_pattern=WorkloadPattern.ZOMBIE,
             recommended_action=ActionType.ABORT_MULTIPART,
             confidence_score=0.96,

@@ -10,13 +10,13 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from cloudreaper.config import Settings
-from cloudreaper.demo.seed_moto import SeededEnvironment, synthetic_aws
-from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
-from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
-from cloudreaper.scanners.network_s3 import NetworkS3Scanner
-from cloudreaper.scanners.rds import RDSScanner
-from cloudreaper.schemas import (
+from nervstack.config import Settings
+from nervstack.demo.seed_moto import SeededEnvironment, synthetic_aws
+from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
+from nervstack.scanners.ec2_ebs import EC2EBSScanner
+from nervstack.scanners.network_s3 import NetworkS3Scanner
+from nervstack.scanners.rds import RDSScanner
+from nervstack.schemas import (
     ActionType,
     MLVerdict,
     ResourceFinding,
@@ -25,7 +25,7 @@ from cloudreaper.schemas import (
     WorkloadPattern,
     utc_now,
 )
-from cloudreaper.storage.lakehouse import FinOpsLakehouse
+from nervstack.storage.lakehouse import FinOpsLakehouse
 
 
 @pytest.fixture
@@ -213,7 +213,7 @@ def test_lakehouse_scan_trend_validation_and_athena_ddl(lake_settings: Settings)
         with pytest.raises(ValueError, match="Invalid scan_id"):
             lake.get_waste_summary_by_service("scan-01'; DROP TABLE scans;--")
 
-        ddl = lake.generate_athena_ddl(s3_bucket="infranerv-finops-lake")
+        ddl = lake.generate_athena_ddl(s3_bucket="nervstack-finops-lake")
         assert "PARTITIONED BY (scan_date STRING, region STRING)" in ddl
-        assert "s3://infranerv-finops-lake/findings/" in ddl
-        assert "MSCK REPAIR TABLE cloudreaper_finops.findings;" in ddl
+        assert "s3://nervstack-finops-lake/findings/" in ddl
+        assert "MSCK REPAIR TABLE nervstack_finops.findings;" in ddl

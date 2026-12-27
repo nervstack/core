@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CloudReaper by InfraNerv — FinOps &amp; Terraform Remediation Console</title>
+  <title>NervStack — FinOps &amp; Terraform Remediation Console</title>
   <style>
     :root {
       --bg: #0b101b;
@@ -80,8 +80,8 @@
   <div class="container">
     <header>
       <div class="brand">
-        <h1>CloudReaper by InfraNerv</h1>
-        <p>Synthetic AWS demo · Estimated savings and Terraform previews for review</p>
+        <h1>NervStack</h1>
+        <p>Proof before delete. Synthetic AWS demo · Estimated savings and Terraform previews</p>
       </div>
       <div class="controls">
         <span class="status" id="status-text">Ready</span>
@@ -212,11 +212,11 @@
           scan_id: currentScanId,
           demo: true,
           apply: false,
-          output_dir: "pr_dry_run_bundle",
+          output_dir: "nervstack_pr_dry_run_bundle",
         }),
       });
       const data = await res.json();
-      document.getElementById("status-text").textContent = `Exported ${data.patch_count} patches to pr_dry_run_bundle/`;
+      document.getElementById("status-text").textContent = `Exported ${data.patch_count} patches to nervstack_pr_dry_run_bundle/`;
     }
 
     runScan(true);

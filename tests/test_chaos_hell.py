@@ -7,11 +7,11 @@ import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
-from cloudreaper.ml.detector import WorkloadDetector
-from cloudreaper.policy import BlastRadiusLimits, ReaperPolicy, enforce_policy_guardrails
-from cloudreaper.scanners.base import AsyncScanRunner
-from cloudreaper.schemas import ActionType, MetricSeries, ResourceFinding, ResourceType
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.policy import BlastRadiusLimits, NervStackPolicy, enforce_policy_guardrails
+from nervstack.scanners.base import AsyncScanRunner
+from nervstack.schemas import ActionType, MetricSeries, ResourceFinding, ResourceType
 
 
 def test_hcl_chaos_same_file_multi_patch_and_corrupt_files(tmp_path: Path) -> None:
@@ -136,7 +136,7 @@ def test_detector_adversarial_signals_and_blast_radius_flood() -> None:
         )
         for idx in range(15)
     ]
-    pol = ReaperPolicy(blast_radius=BlastRadiusLimits(max_patches_per_run=5))
+    pol = NervStackPolicy(blast_radius=BlastRadiusLimits(max_patches_per_run=5))
     _, capped_v, notes = enforce_policy_guardrails(flood_f, flood_v, pol)
     active = [v for v in capped_v if v.recommended_action != ActionType.NO_ACTION]
     assert len(active) == 5

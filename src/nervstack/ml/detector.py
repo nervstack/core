@@ -12,7 +12,7 @@ from sklearn.ensemble import IsolationForest
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
-from cloudreaper.schemas import (
+from nervstack.schemas import (
     ActionType,
     MetricSeries,
     MLVerdict,

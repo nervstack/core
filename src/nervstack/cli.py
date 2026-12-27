@@ -1,4 +1,4 @@
-"""Command-line interface for CloudReaper by InfraNerv."""
+"""Command-line interface for NervStack."""
 
 from __future__ import annotations
 
@@ -14,24 +14,24 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from cloudreaper.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
-from cloudreaper.config import Settings, get_settings
-from cloudreaper.demo import SAMPLE_INFRA
-from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
-from cloudreaper.ml.detector import WorkloadDetector
-from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
-from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
-from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
-from cloudreaper.scanners.commitments import CommitmentAdvisor
-from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
-from cloudreaper.scanners.network_s3 import NetworkS3Scanner
-from cloudreaper.scanners.rds import RDSScanner
-from cloudreaper.schemas import MetricSeries, ResourceFinding, ScanReport, TerraformPatch, utc_now
-from cloudreaper.storage.lakehouse import FinOpsLakehouse
+from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
+from nervstack.config import Settings, get_settings
+from nervstack.demo import SAMPLE_INFRA
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
+from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
+from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
+from nervstack.scanners.commitments import CommitmentAdvisor
+from nervstack.scanners.ec2_ebs import EC2EBSScanner
+from nervstack.scanners.network_s3 import NetworkS3Scanner
+from nervstack.scanners.rds import RDSScanner
+from nervstack.schemas import MetricSeries, ResourceFinding, ScanReport, TerraformPatch, utc_now
+from nervstack.storage.lakehouse import FinOpsLakehouse
 
 app = typer.Typer(
-    name="cloudreaper",
-    help="CloudReaper by InfraNerv — FinOps telemetry lakehouse, ML detector, and IaC patcher.",
+    name="nervstack",
+    help="NervStack — Proof before delete. Investigate AWS costs and preview Terraform changes.",
     no_args_is_help=True,
 )
 console = Console()
@@ -53,7 +53,7 @@ def _build_settings(
         updates["lookback_days"] = lookback_days
     if data_dir is not None:
         updates["data_dir"] = data_dir
-        updates["duckdb_path"] = data_dir / "cloudreaper.duckdb"
+        updates["duckdb_path"] = data_dir / "nervstack.duckdb"
         updates["parquet_dir"] = data_dir / "lake"
     return base.model_copy(update=updates) if updates else base
 
@@ -88,7 +88,7 @@ def _write_pr_bundle(
 
     total_patch_savings = round(sum(p.monthly_savings_usd for p in patches), 2)
     lines = [
-        f"# CloudReaper by InfraNerv — Remediation PR ({report.scan_id})",
+        f"# NervStack — Remediation PR ({report.scan_id})",
         "",
         f"- **Monthly Spend Audited:** ${report.total_monthly_spend_usd:,.2f}",
         f"- **Total Recoverable Savings:** ${report.total_potential_savings_usd:,.2f}/mo",
@@ -124,7 +124,7 @@ async def _execute_scan(
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}"
 
     if settings.demo_mode:
-        from cloudreaper.demo.seed_moto import synthetic_aws
+        from nervstack.demo.seed_moto import synthetic_aws
 
         scope = synthetic_aws()
     else:
@@ -150,7 +150,7 @@ async def _execute_scan(
             runner.shutdown()
 
         classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
-        policy = ReaperPolicy.load(Path(".cloudreaper.yaml"))
+        policy = NervStackPolicy.load()
         classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
             classified_findings, verdicts, policy
         )
@@ -241,7 +241,7 @@ def scan(
         _write_pr_bundle(output_dir, report, report.patches, patched_files)
 
     verdict_by_id = {v.resource_id: v for v in report.verdicts}
-    table = Table(title=f"CloudReaper Scan Summary ({report.scan_id})")
+    table = Table(title=f"NervStack Scan Summary ({report.scan_id})")
     table.add_column("Resource", style="bold")
     table.add_column("Type")
     table.add_column("Region")
@@ -272,7 +272,7 @@ def scan(
             f"Recoverable Savings: [bold green]"
             f"${report.total_potential_savings_usd:,.2f}/mo[/bold green] | "
             f"Terraform Patches: [bold]{len(report.patches)}[/bold]",
-            title="CloudReaper by InfraNerv",
+            title="NervStack",
         )
     )
 
@@ -398,7 +398,7 @@ def export_ddl(
     database: Annotated[
         str,
         typer.Option("--database", help="Athena/Glue database name."),
-    ] = "cloudreaper_finops",
+    ] = "nervstack_finops",
     output: Annotated[
         Path | None,
         typer.Option("--output", help="Optional path to write SQL DDL file."),
@@ -474,7 +474,7 @@ def doctor(
     if as_json:
         typer.echo(json.dumps({"checks": checks}, indent=2))
         return
-    tbl = Table(title="CloudReaper by InfraNerv — Pre-Flight Doctor")
+    tbl = Table(title="NervStack — Pre-Flight Doctor")
     for col in ("Check", "Status", "Detail"):
         tbl.add_column(col)
     for c in checks:
@@ -484,11 +484,11 @@ def doctor(
 
 @app.command("policy-check")
 def policy_check(
-    policy_file: Annotated[Path, typer.Option("--policy")] = Path(".cloudreaper.yaml"),
+    policy_file: Annotated[Path | None, typer.Option("--policy")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Validate .cloudreaper.yaml blast-radius and tag protection rules."""
-    pol = ReaperPolicy.load(policy_file)
+    """Validate .nervstack.yaml blast-radius and tag protection rules."""
+    pol = NervStackPolicy.load(policy_file)
     if as_json:
         typer.echo(pol.model_dump_json(indent=2))
         return

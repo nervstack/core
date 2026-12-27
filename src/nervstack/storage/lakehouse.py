@@ -12,8 +12,8 @@ from typing import Any, Self
 import duckdb
 import pyarrow as pa
 
-from cloudreaper.config import Settings, get_settings
-from cloudreaper.schemas import MetricSeries, ScanReport
+from nervstack.config import Settings, get_settings
+from nervstack.schemas import MetricSeries, ScanReport
 
 _SAFE_SCAN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -556,10 +556,10 @@ class FinOpsLakehouse:
     def generate_athena_ddl(
         self,
         s3_bucket: str | None = None,
-        database_name: str = "cloudreaper_finops",
+        database_name: str = "nervstack_finops",
     ) -> str:
         """Generate AWS Athena DDL for querying the Hive-partitioned Parquet lake on S3."""
-        bucket = s3_bucket or self.settings.s3_lake_bucket or "your-cloudreaper-finops-lake"
+        bucket = s3_bucket or self.settings.s3_lake_bucket or "your-nervstack-finops-lake"
         return f"""CREATE DATABASE IF NOT EXISTS {database_name};
 
 CREATE EXTERNAL TABLE IF NOT EXISTS {database_name}.findings (

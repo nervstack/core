@@ -8,8 +8,8 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from cloudreaper.scanners.base import create_boto_client
-from cloudreaper.schemas import ActionType, MLVerdict, ResourceFinding, ResourceType, utc_now
+from nervstack.scanners.base import create_boto_client
+from nervstack.schemas import ActionType, MLVerdict, ResourceFinding, ResourceType, utc_now
 
 
 class CommitmentAdvisor:

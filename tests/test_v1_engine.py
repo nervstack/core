@@ -9,13 +9,13 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from cloudreaper.cli import app
-from cloudreaper.config import Settings
-from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
-from cloudreaper.ml.detector import WorkloadDetector
-from cloudreaper.scanners.base import AsyncScanRunner
-from cloudreaper.schemas import ActionType, MetricSeries, ResourceFinding, ResourceType
-from cloudreaper.storage.lakehouse import FinOpsLakehouse
+from nervstack.cli import app
+from nervstack.config import Settings
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.scanners.base import AsyncScanRunner
+from nervstack.schemas import ActionType, MetricSeries, ResourceFinding, ResourceType
+from nervstack.storage.lakehouse import FinOpsLakehouse
 
 
 def test_tolerant_runner_and_metric_ttl_cache(tmp_path: Path) -> None:
@@ -120,7 +120,7 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
 
 
 def test_doctor_cli_demo_mode(tmp_path: Path) -> None:
-    """Verify cloudreaper doctor validates DuckDB, Terraform AST, and demo mode."""
+    """Verify nervstack doctor validates DuckDB, Terraform AST, and demo mode."""
     res = CliRunner().invoke(app, ["doctor", "--demo", "--data-dir", str(tmp_path), "--json"])
     assert res.exit_code == 0
     payload = json.loads(res.stdout)
@@ -128,12 +128,12 @@ def test_doctor_cli_demo_mode(tmp_path: Path) -> None:
 
 
 def test_policy_guardrails_and_commitment_fusion(tmp_path: Path) -> None:
-    """Verify .cloudreaper.yaml blocks protected prod/tag resources and computes SP advisory."""
-    from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
-    from cloudreaper.scanners.commitments import CommitmentAdvisor
-    from cloudreaper.schemas import MLVerdict, WorkloadPattern
+    """Verify .nervstack.yaml blocks protected prod/tag resources and computes SP advisory."""
+    from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
+    from nervstack.scanners.commitments import CommitmentAdvisor
+    from nervstack.schemas import MLVerdict, WorkloadPattern
 
-    pol = ReaperPolicy.load()
+    pol = NervStackPolicy.load()
     prod_ec2 = ResourceFinding(
         resource_id="i-prod01",
         resource_type=ResourceType.EC2_INSTANCE,

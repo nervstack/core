@@ -10,18 +10,18 @@ from unittest.mock import Mock
 import pytest
 from botocore.httpsession import URLLib3Session
 
-from cloudreaper import cli
-from cloudreaper.aws_runtime import (
+from nervstack import cli
+from nervstack.aws_runtime import (
     AWSExecutionPool,
     AWSReadOnlyViolation,
     AWSScanInProgress,
     exclusive_aws_access,
 )
-from cloudreaper.config import Settings
-from cloudreaper.demo import seed_moto
-from cloudreaper.scanners import ec2_ebs, network_s3
-from cloudreaper.scanners.base import AsyncScanRunner
-from cloudreaper.schemas import ResourceFinding, ResourceType
+from nervstack.config import Settings
+from nervstack.demo import seed_moto
+from nervstack.scanners import ec2_ebs, network_s3
+from nervstack.scanners.base import AsyncScanRunner
+from nervstack.schemas import ResourceFinding, ResourceType
 
 
 @pytest.mark.parametrize("stop", ["outer", "network", "regional", "cancel"])

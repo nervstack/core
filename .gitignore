@@ -49,6 +49,7 @@ data/
 *.parquet
 pricing_cache.json
 pr_dry_run_bundle/
+nervstack_pr_dry_run_bundle/
 patches.json
 remediation.patch
 PR_SUMMARY.md

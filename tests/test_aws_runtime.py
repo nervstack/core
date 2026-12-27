@@ -20,23 +20,23 @@ from botocore.stub import ANY, Stubber
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from cloudreaper import aws_runtime
-from cloudreaper.api.server import app as api
-from cloudreaper.aws_runtime import (
+from nervstack import aws_runtime
+from nervstack.api.server import app as api
+from nervstack.aws_runtime import (
     READ_ONLY_OPERATIONS,
     AWSExecutionPool,
     AWSReadOnlyViolation,
     AWSScanInProgress,
     create_boto_client,
 )
-from cloudreaper.cli import app
-from cloudreaper.config import Settings
-from cloudreaper.demo import seed_moto
-from cloudreaper.scanners import base
-from cloudreaper.scanners.commitments import CommitmentAdvisor
-from cloudreaper.scanners.network_s3 import NetworkS3Scanner
-from cloudreaper.scanners.rds import RDSScanner
-from cloudreaper.schemas import ResourceType
+from nervstack.cli import app
+from nervstack.config import Settings
+from nervstack.demo import seed_moto
+from nervstack.scanners import base
+from nervstack.scanners.commitments import CommitmentAdvisor
+from nervstack.scanners.network_s3 import NetworkS3Scanner
+from nervstack.scanners.rds import RDSScanner
+from nervstack.schemas import ResourceType
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -87,7 +87,7 @@ def test_rejection_precedes_stubs_serialization_and_retries(
     with Stubber(client), pytest.raises(AWSReadOnlyViolation) as caught:
         getattr(client, method)(Payload={"request": "private-request", "token": "private-token"})
     assert (caught.value.service, caught.value.operation) == (service, operation)
-    assert str(caught.value) == f"CloudReaper read-only policy blocked {service}:{operation}"
+    assert str(caught.value) == f"NervStack read-only policy blocked {service}:{operation}"
     reached.assert_not_called()
     offline.assert_not_called()
 
@@ -103,9 +103,9 @@ def test_unknown_service_rejected_before_sdk_construction(service: str) -> None:
 def test_future_operation_and_settings_cannot_expand_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("CLOUDREAPER_DEMO_MODE", "true")
-    monkeypatch.setenv("CLOUDREAPER_READ_ONLY", "false")
-    monkeypatch.setenv("CLOUDREAPER_ALLOWED_OPERATIONS", '["ec2:DescribeFutureData"]')
+    monkeypatch.setenv("NERVSTACK_DEMO_MODE", "true")
+    monkeypatch.setenv("NERVSTACK_READ_ONLY", "false")
+    monkeypatch.setenv("NERVSTACK_ALLOWED_OPERATIONS", '["ec2:DescribeFutureData"]')
     assert Settings().demo_mode
     with pytest.raises(TypeError):
         READ_ONLY_OPERATIONS["ec2"] = frozenset({"DescribeFutureData"})
@@ -329,7 +329,7 @@ def test_cli_and_api_stop_on_policy_errors(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(RDSScanner, "_fetch_db_instances", forbidden_call)
     before = dict(os.environ)
-    message = "CloudReaper read-only policy blocked rds:DeleteDBInstance"
+    message = "NervStack read-only policy blocked rds:DeleteDBInstance"
     result = CliRunner().invoke(app, ["scan", "--demo", "--data-dir", str(tmp_path)])
     assert result.exit_code == 1
     assert message in result.output
@@ -344,12 +344,12 @@ def test_cli_and_api_stop_on_policy_errors(tmp_path: Path, monkeypatch: pytest.M
         with aws_runtime.exclusive_aws_access():
             response = client.post("/api/scans", json=body)
             assert response.status_code == 409
-    assert not (tmp_path / "cloudreaper.duckdb").exists()
+    assert not (tmp_path / "nervstack.duckdb").exists()
 
 
 def test_sdk_construction_stays_in_runtime_and_fixture_seeder() -> None:
     """Inspect imports and calls, including aliases and local imports."""
-    src = ROOT / "src/cloudreaper"
+    src = ROOT / "src/nervstack"
     violations = []
     for path in src.rglob("*.py"):
         relative = path.relative_to(src).as_posix()

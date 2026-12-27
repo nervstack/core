@@ -1,4 +1,4 @@
-"""Centralized, environment-driven configuration for CloudReaper."""
+"""Centralized, environment-driven configuration for NervStack."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     """Validated application settings loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_prefix="CLOUDREAPER_",
+        env_prefix="NERVSTACK_",
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
@@ -29,9 +29,9 @@ class Settings(BaseSettings):
     lookback_days: int = Field(default=30, ge=7, le=90)
 
     # --- Storage & Lakehouse Paths ---
-    data_dir: Path = Path("data")
-    duckdb_path: Path = Path("data/cloudreaper.duckdb")
-    parquet_dir: Path = Path("data/lake")
+    data_dir: Path = Path("data/nervstack")
+    duckdb_path: Path = Path("data/nervstack/nervstack.duckdb")
+    parquet_dir: Path = Path("data/nervstack/lake")
     s3_lake_bucket: str | None = None
 
     # --- FinOps & ML Thresholds ---

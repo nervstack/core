@@ -1,7 +1,9 @@
-# CloudReaper
+# NervStack
 
-**Proof before delete.** CloudReaper is a local-first, open-source AWS FinOps
-tool for investigating potential waste. It combines inventory, CloudWatch
+**Proof before delete.**
+
+NervStack is an open-core infrastructure intelligence and optimization product.
+This local AWS preview combines inventory, CloudWatch
 signals and policy checks to explain recommendations, estimate monthly costs
 and preview Terraform changes. No hosted service is required.
 
@@ -15,37 +17,44 @@ and preview Terraform changes. No hosted service is required.
 [Development](docs/development.md) · [Roadmap](docs/roadmap.md) ·
 [Security](SECURITY.md)
 
+Repository target [nervstack/core](https://github.com/nervstack/core) ·
+Planned domain `https://nervstack.com`. Use the source checkout for this preview.
+
 ## Why investigate idle resources?
 
 An unused instance and a Sunday billing job can look identical on Tuesday.
 A gap in telemetry tells you nothing about activity. A quiet database may be
 a disaster-recovery standby, and an old snapshot may be a required backup.
 If ownership or dependencies are unresolved, investigate before deciding.
-CloudReaper can suggest where to look. A human reviewer still needs to
+NervStack can suggest where to look. A human reviewer still needs to
 establish workload purpose, recovery needs and likely impact.
 
 ## Quick start
+
+Upgrading an existing workspace? Read the [migration guide](docs/development.md#migration-to-nervstack)
+before starting the CLI or dashboard. Settings now use `NERVSTACK_` and
+the default data directory is separate from earlier scans.
 
 From the source checkout, use Python 3.11+ and a POSIX shell. Installation
 needs access to dependencies. The synthetic demo runs offline without AWS
 credentials or the Terraform executable.
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
+python3 -m venv .venv-nervstack
+. .venv-nervstack/bin/activate
 python -m pip install .
-cloudreaper --help
+nervstack --help
 work=$(mktemp -d)
 cd "$work" || exit 1
-cloudreaper doctor --demo --json
-cloudreaper scan --demo --output-dir bundle
-cloudreaper report --json
+nervstack doctor --demo --json
+nervstack scan --demo --output-dir bundle
+nervstack report --json
 cat bundle/PR_SUMMARY.md
 ```
 
 Keep `--demo` on scans, doctor and patch previews to avoid live AWS access.
-Use a clean environment without AWS credentials or CloudReaper overrides.
-The temporary directory keeps local DuckDB and Parquet data under `data/`.
+Use a clean environment without AWS credentials or NervStack overrides.
+The temporary directory keeps local DuckDB and Parquet data under `data/nervstack/`.
 The report shows service totals, ranked findings and scan trends. Review
 `bundle/patches.json` and `bundle/remediation.patch` as text only.
 
@@ -71,7 +80,7 @@ Only on a trusted, isolated single-user machine without sensitive files,
 run this from the same temporary directory with the environment active.
 
 ```sh
-uvicorn cloudreaper.api.server:app --host 127.0.0.1 --port 8000
+uvicorn nervstack.api.server:app --host 127.0.0.1 --port 8000
 ```
 
 Open [the dashboard](http://127.0.0.1:8000/) to start a new synthetic scan.
@@ -105,7 +114,7 @@ flowchart TD
   multipart uploads.
 - Hourly CPU, connection or traffic statistics inform workload rules for
   EC2, RDS and NAT respectively. Other findings use resource attributes.
-- A working-directory `.cloudreaper.yaml` overrides built-in policy defaults.
+- A working-directory `.nervstack.yaml` overrides built-in policy defaults.
   Rules can suppress recommendations before Terraform matching.
 
 See [how a scan works](docs/architecture.md) for concurrency, pricing,
@@ -113,7 +122,7 @@ classification and storage details.
 
 ## AWS safety and limitations
 
-CloudReaper checks each AWS operation against a fixed
+NervStack checks each AWS operation against a fixed
 [service and operation inventory](docs/architecture.md#read-only-aws-execution)
 before the SDK sends it. Unknown services, unlisted reads and writes fail
 locally even with broader credentials. Only the isolated Moto seeder writes
@@ -123,8 +132,8 @@ Use independent least-privilege IAM. The [example policy](deploy/aws-readonly-au
 is for review only. Offline tests do not establish live AWS behavior or
 the safety of proposed changes. The prototype lacks reliable telemetry
 coverage checks, dependency analysis, verified Terraform identity and
-measured savings. The [engineering roadmap](docs/roadmap.md)
-prioritizes safety before broader investigation, GitOps and financial validation.
+measured savings. The [engineering roadmap](docs/roadmap.md) prioritizes
+foundation and security, then AWS intelligence and Kubernetes integration.
 
 ## Contributing and security
 
@@ -135,5 +144,5 @@ out of issues and contributions.
 
 ## License
 
-CloudReaper is licensed under the [Apache License 2.0](LICENSE).
+NervStack is licensed under the [Apache License 2.0](LICENSE).
 See [NOTICE](NOTICE) for attribution. Dependencies retain their own licenses.

@@ -16,8 +16,8 @@ import boto3
 from botocore.httpsession import URLLib3Session
 from moto import mock_aws, settings
 
-from cloudreaper.aws_runtime import exclusive_aws_access
-from cloudreaper.schemas import MetricSeries
+from nervstack.aws_runtime import exclusive_aws_access
+from nervstack.schemas import MetricSeries
 
 T = TypeVar("T")
 

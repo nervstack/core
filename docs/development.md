@@ -12,9 +12,52 @@ Keep quick-start examples in the README and verification steps here.
 
 `tests/` contains pytest unit and integration tests. `deploy/` contains an example
 read-only IAM policy. No AWS setup is needed for development. The tracked
-`.cloudreaper.yaml` illustrates the default policy embedded in `policy.py`.
+`.nervstack.yaml` illustrates the default policy embedded in `policy.py`.
 A working-directory policy overrides the defaults. Use a fresh working directory
 to avoid local configuration or combining demo and other results.
+
+## Migration to NervStack
+
+Use a fresh virtual environment as shown [below](#reproduce-the-checks).
+The distribution, import package and executable changed from `cloudreaper`
+to `nervstack`. There is no alias. Old editable installs can leave an
+obsolete command and metadata pointing at the same checkout. Check
+`python -m pip list --editable` and `command -v nervstack`. Update Python
+callers to use `nervstack.policy.NervStackPolicy` in place of `ReaperPolicy`.
+Use `nervstack.api.server:app` for Uvicorn. The health service ID is
+`nervstack`. Local containers now run as `nervstack` in `/home/nervstack`.
+
+Before starting a scan or opening the dashboard, back up your workspace
+and review these settings. The dashboard starts a synthetic scan on load.
+
+- **Environment.** Replace `CLOUDREAPER_` with `NERVSTACK_` in the shell
+  and local `.env`. The old prefix is ignored. For example, use
+  `NERVSTACK_MAX_CONCURRENCY=4`. AWS SDK variables are unchanged. Always
+  pass `--demo` explicitly for offline work.
+- **Policy.** Scans and `nervstack policy-check --json` use `.nervstack.yaml`
+  first, then `.cloudreaper.yaml` if present, then built-in defaults. Files
+  are never merged or rewritten. Review and copy custom rules into the new
+  file without replacing any existing rules. Compare with
+  `nervstack policy-check --policy .cloudreaper.yaml --json` when migrating.
+  Defaults honor both `ReaperIgnore` and `NervStackIgnore`. Include both
+  keys in custom exclusions if you rely on them.
+- **History.** Defaults now live under `data/nervstack/` with
+  `nervstack.duckdb`, `lake/` and `pricing_cache.json`. Nothing migrates
+  automatically. The old `data/cloudreaper.duckdb`, `data/lake/` and
+  `data/pricing_cache.json` stay in place. For historical reports, close
+  all writers and copy a cleanly closed database to a fresh directory as
+  `nervstack.duckdb`. Run `nervstack report --data-dir PATH --json` there.
+  Keep archived Parquet and cache files separate from new scans.
+- **Overrides and exports.** CLI `--data-dir` and API `data_dir` use the
+  selected directory directly for all three paths. Environment settings
+  `NERVSTACK_DATA_DIR`, `NERVSTACK_DUCKDB_PATH` and `NERVSTACK_PARQUET_DIR`
+  are independent. The dashboard exports to `nervstack_pr_dry_run_bundle/`.
+  Use fresh data and export directories. Reusing paths can replace matching
+  Parquet files, cached prices or review bundles.
+- **Generated text.** Athena DDL now defaults to `nervstack_finops`. Specify
+  `--database` and `--bucket` for existing names. Terraform previews use
+  `nervstack-` for schedule tags and lifecycle rule IDs. Review downstream
+  references manually. The rename makes no AWS or Terraform changes.
 
 ## Adding an AWS read
 
@@ -42,16 +85,16 @@ The base install includes the ML stack and Moto. The old `ml` and `api` extra
 names remain accepted. Test and build tools are in `dev`.
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
+python3 -m venv .venv-nervstack
+. .venv-nervstack/bin/activate
 python -m pip install -e '.[dev]'
 python -m pip check
 ruff check .
 ruff format --check .
 python -m pytest -q
-cloudreaper --help
-cloudreaper doctor --demo --json
-cloudreaper policy-check --json
+nervstack --help
+nervstack doctor --demo --json
+nervstack policy-check --json
 python -m build
 ```
 
@@ -64,16 +107,16 @@ Verify the wheel alone in a second environment outside the repository.
 ```sh
 work=$(mktemp -d)
 python -m venv "$work/runtime"
-"$work/runtime/bin/python" -m pip install dist/cloudreaper-*.whl
+"$work/runtime/bin/python" -m pip install dist/nervstack-*.whl
 (
   cd "$work" || exit 1
   . runtime/bin/activate
   python -m pip check
-  python -c 'from cloudreaper.api.server import app; print(app.version)'
-  cloudreaper --help
-  cloudreaper doctor --demo --json
-  cloudreaper scan --demo --output-dir bundle
-  cloudreaper report --json
+  python -c 'from nervstack.api.server import app; print(app.version)'
+  nervstack --help
+  nervstack doctor --demo --json
+  nervstack scan --demo --output-dir bundle
+  nervstack report --json
   python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
 )
 ```
@@ -100,19 +143,19 @@ Overlapping AWS collection in one process returns HTTP 409. A read-only
 policy violation returns HTTP 403 and stops the scan. Neither error should
 be treated as a successful report.
 
-For a local smoke test start `uvicorn cloudreaper.api.server:app --host 127.0.0.1 --port 8000`
+For a local smoke test start `uvicorn nervstack.api.server:app --host 127.0.0.1 --port 8000`
 in the activated environment. From another terminal request `curl -fsS http://127.0.0.1:8000/health`
 and `curl -fsS http://127.0.0.1:8000/`. Expect a JSON status of `ok` and dashboard HTML.
 Stop the process after checking. The Docker equivalent uses container loopback only.
 
 ```sh
-docker build -t cloudreaper:dev .
-id=$(docker run --detach --network none cloudreaper:dev)
+docker build -t nervstack:dev .
+id=$(docker run --detach --network none nervstack:dev)
 docker logs "$id"
 # After Uvicorn reports startup complete
 docker exec "$id" id -u
 docker exec "$id" python -c 'from urllib.request import urlopen; print(urlopen("http://127.0.0.1:8000/health").read())'
-docker exec "$id" cloudreaper scan --demo
+docker exec "$id" nervstack scan --demo
 docker stop "$id"
 docker rm "$id"
 ```
@@ -126,7 +169,7 @@ Terraform paths also broke previews outside the checkout. The base distribution
 omitted mandatory detector imports and put Moto in the development extra.
 Hatchling now ships the demo and static assets with the application. The demo
 blocks outbound SDK requests, isolates AWS configuration and skips live price
-caches. The non-root container now launches `cloudreaper.api.server:app` on
+caches. The non-root container now launches `nervstack.api.server:app` on
 loopback. CI exercises the installed wheel and private container startup.
 
 Implementation and local Python checks are complete on Python 3.14.4. The original

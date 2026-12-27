@@ -8,14 +8,14 @@ from datetime import timedelta
 import numpy as np
 import pytest
 
-from cloudreaper.config import Settings
-from cloudreaper.demo.seed_moto import synthetic_aws
-from cloudreaper.ml.detector import WorkloadDetector
-from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
-from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
-from cloudreaper.scanners.network_s3 import NetworkS3Scanner
-from cloudreaper.scanners.rds import RDSScanner
-from cloudreaper.schemas import (
+from nervstack.config import Settings
+from nervstack.demo.seed_moto import synthetic_aws
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
+from nervstack.scanners.ec2_ebs import EC2EBSScanner
+from nervstack.scanners.network_s3 import NetworkS3Scanner
+from nervstack.scanners.rds import RDSScanner
+from nervstack.schemas import (
     ActionType,
     MetricSeries,
     ResourceFinding,

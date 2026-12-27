@@ -17,10 +17,10 @@ from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from cloudreaper import aws_runtime
-from cloudreaper.aws_runtime import AWSReadOnlyViolation, ScanWarning
-from cloudreaper.config import Settings, get_settings
-from cloudreaper.schemas import ResourceFinding, ResourceType
+from nervstack import aws_runtime
+from nervstack.aws_runtime import AWSReadOnlyViolation, ScanWarning
+from nervstack.config import Settings, get_settings
+from nervstack.schemas import ResourceFinding, ResourceType
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +323,7 @@ class AsyncScanRunner:
         self._semaphore: asyncio.Semaphore | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, max_workers),
-            thread_name_prefix="cloudreaper-aws",
+            thread_name_prefix="nervstack-aws",
         )
         self.warnings: list[ScanWarning] = []
 

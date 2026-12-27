@@ -1,4 +1,4 @@
-# Contributing to CloudReaper
+# Contributing to NervStack
 
 Read [AGENTS.md](AGENTS.md) for engineering rules and the
 [development guide](docs/development.md) for installed-wheel and API checks.
@@ -6,8 +6,8 @@ From the checkout, use Python 3.11+ and a feature branch such as
 `feat/cr-006-telemetry-coverage`. Keep unrelated work separate.
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
+python3 -m venv .venv-nervstack
+. .venv-nervstack/bin/activate
 python -m pip install -e '.[dev]'
 python -m pip check
 ruff format .
@@ -19,8 +19,8 @@ python -m build
 
 ## Prepare a change
 
-- Keep code in the owning module under `src/cloudreaper/`, packaged examples
-  in `src/cloudreaper/demo/`, tests in `tests/test_*.py`, documentation in
+- Keep code in the owning module under `src/nervstack/`, packaged examples
+  in `src/nervstack/demo/`, tests in `tests/test_*.py`, documentation in
   `docs/` and CI in `.github/workflows/`. Justify dependency changes.
 - Add regression tests for features and fixes. Cover insufficient evidence
   and failure cases. Use mocks, temporary storage and synthetic fixture

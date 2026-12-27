@@ -1,12 +1,24 @@
-# CloudReaper engineering guide
+# NervStack engineering guide
 
-CloudReaper is a local-first AWS FinOps prototype. It combines inventory, telemetry
-and policy checks to explain potential waste and propose reviewable Terraform changes.
+NervStack is an open-core infrastructure intelligence and optimization product.
+Today's local AWS prototype combines inventory, telemetry and policy checks to
+explain potential waste and propose reviewable Terraform changes.
+
+## Product direction
+
+- AWS and Kubernetes are the initial platforms. Plan for EKS-to-AWS resource
+  correlation and cost deduplication. Azure and GCP are future expansion.
+- Python remains the primary backend. The planned React and TypeScript frontend
+  will support Groundcover-inspired infrastructure topology and editable
+  connected-node investigation workflows. Editing an investigation must never
+  change infrastructure.
+- Preserve feature-based Git history. Keep maintenance separate from roadmap
+  features. Never commit, merge or push automatically.
 
 ## Working here
 
 - Keep the Python 3.11+ src layout. Put features in the owning module under
-  `src/cloudreaper/` and regression tests in `tests/test_*.py`. Avoid unrelated refactoring.
+  `src/nervstack/` and regression tests in `tests/test_*.py`. Avoid unrelated refactoring.
 - Typer (`cli.py`) and FastAPI (`api/server.py`, `dashboard/`) share scan orchestration.
   `scanners/` runs boto3 in worker threads. `ml/` uses NumPy, statsmodels and
   scikit-learn. `storage/` owns DuckDB and Parquet. `iac/` parses HCL.
@@ -18,7 +30,9 @@ and policy checks to explain potential waste and propose reviewable Terraform ch
 
 ## Proof before delete
 
-- AWS scans are read-only. Never autonomously modify or delete infrastructure.
+- Keep essential infrastructure safety checks open source. Provider access is
+  default-deny and read-only. AI must never override deterministic safety policies.
+  Never autonomously modify or delete infrastructure.
   Terraform changes require customer-controlled review and validation.
 - Missing telemetry never proves inactivity. Never claim an optimization is safe
   without sufficient evidence.
@@ -33,7 +47,7 @@ and policy checks to explain potential waste and propose reviewable Terraform ch
 Install with `python -m pip install -e '.[dev]'` in a virtual environment. Every
 feature needs regression tests. Run `ruff check .`, `ruff format --check .`,
 `python -m pytest` and `python -m build`. Verify the installed wheel outside the
-checkout with `cloudreaper --help` and `cloudreaper scan --demo`. Follow the
+checkout with `nervstack --help` and `nervstack scan --demo`. Follow the
 development guide for API and container changes. Review the diff and report failures
 or skipped checks. Only claim verified test, benchmark and integration results.
-Never commit or push without explicit user approval.
+Never commit, merge or push without explicit user approval.

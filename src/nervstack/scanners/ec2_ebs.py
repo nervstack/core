@@ -7,14 +7,14 @@ from typing import Any
 
 from botocore.client import BaseClient
 
-from cloudreaper.scanners.base import (
+from nervstack.scanners.base import (
     BaseScanner,
     create_boto_client,
     extract_tags,
     gather_scoped,
     paginate_sync,
 )
-from cloudreaper.schemas import ResourceFinding, ResourceType
+from nervstack.schemas import ResourceFinding, ResourceType
 
 DEFAULT_STALE_SNAPSHOT_DAYS = 90
 

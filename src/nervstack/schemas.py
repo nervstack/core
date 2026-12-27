@@ -1,4 +1,4 @@
-"""Strict Pydantic v2 domain schemas and safety invariants for CloudReaper."""
+"""Strict Pydantic v2 domain schemas and safety invariants for NervStack."""
 
 from __future__ import annotations
 

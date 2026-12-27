@@ -6,11 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE ./
-COPY src/cloudreaper/ ./src/cloudreaper/
+COPY src/nervstack/ ./src/nervstack/
 RUN python -m pip install --no-cache-dir . \
-    && useradd --create-home --user-group cloudreaper
+    && useradd --create-home --user-group nervstack
 
-USER cloudreaper
-WORKDIR /home/cloudreaper
+USER nervstack
+WORKDIR /home/nervstack
 # Development only. Keep unauthenticated filesystem writes on container loopback.
-CMD ["uvicorn", "cloudreaper.api.server:app", "--host", "127.0.0.1", "--port", "8000"]
+CMD ["uvicorn", "nervstack.api.server:app", "--host", "127.0.0.1", "--port", "8000"]

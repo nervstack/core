@@ -1,12 +1,33 @@
 # How a scan works
 
-CloudReaper runs in a local Python process. The [overview diagram](../README.md#architecture)
-shows the shared path. Module paths below are relative to [src/cloudreaper](../src/cloudreaper/).
+NervStack runs in a local Python process. The [overview diagram](../README.md#architecture)
+shows the shared path. Module paths below are relative to [src/nervstack](../src/nervstack/).
+
+## Product direction
+
+NervStack is an open-core infrastructure intelligence and optimization product.
+AWS and Kubernetes are the initial platforms. Only AWS collection is implemented
+in this preview. Planned EKS-to-AWS resource correlation will connect workloads
+to their underlying resources so shared costs can be counted once. Azure and
+GCP are future expansion targets.
+
+Python remains the primary backend. The planned React and TypeScript frontend
+will offer a Groundcover-inspired infrastructure topology view. Investigators
+will be able to edit connected-node workflows to explore resource relationships
+without changing the infrastructure itself. The current dashboard is static HTML
+and JavaScript served by FastAPI.
+
+Essential infrastructure safety checks remain open source. Provider access is
+read-only and default-deny. AI must never override deterministic safety policies.
+Infrastructure changes require human review and validation. Autonomous mutation
+is prohibited. Preserve feature-based Git history and keep commits, merges and
+pushes under explicit maintainer control.
 
 ## Entry points and scope
 
 Typer in `cli.py` and FastAPI in `api/server.py` both call `_execute_scan`.
-`config.py` reads Pydantic settings from the environment and local `.env`.
+`config.py` reads `NERVSTACK_` settings from the environment and local `.env`.
+See the [migration guide](development.md#migration-to-nervstack) for data and policy paths.
 Command options and API requests supply overrides. `schemas.py` defines the
 findings, time series, verdicts, patches and scan report passed between stages.
 
@@ -18,7 +39,7 @@ code runs in both modes. Keep data directories separate.
 
 ## Read-only AWS execution
 
-The [runtime](../src/cloudreaper/aws_runtime.py) owns the immutable
+The [runtime](../src/nervstack/aws_runtime.py) owns the immutable
 `READ_ONLY_OPERATIONS` map. The scanner factory delegates to it with the
 existing timeouts and adaptive retries. Explicit sessions and the normal
 boto3 credential chain still work. Unknown services fail before session
@@ -146,8 +167,9 @@ resource ID alone, so equal IDs in different regions can collide.
    Isolation Forest anomaly fraction is computed but does not select actions.
    Other resources use structural checks. Action-specific ratios or caps
    convert cost into estimated savings.
-3. `policy.py` loads the working directory's `.cloudreaper.yaml` or embedded
-   defaults. Tag and name exclusions, protected environment actions, a
+3. `policy.py` loads the working directory's `.nervstack.yaml`, falling back to
+   the legacy policy and then embedded defaults. Tag and name exclusions,
+   protected environment actions, a
    monthly cost ceiling and a count limit can suppress actions and zero
    their savings. This happens before Terraform matching, so an unmatched
    recommendation can consume a slot.

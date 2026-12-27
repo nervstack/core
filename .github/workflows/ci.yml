@@ -1,4 +1,4 @@
-name: CloudReaper CI
+name: NervStack CI
 on:
   push:
     branches: [main]
@@ -24,29 +24,29 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: python -m pytest -v
-      - run: cloudreaper doctor --demo --json
-      - run: cloudreaper policy-check --json
+      - run: nervstack doctor --demo --json
+      - run: nervstack policy-check --json
       - name: Build from sdist and exercise the base wheel outside the checkout
         run: |
           python -m build
           python -m venv "$RUNNER_TEMP/runtime"
           source "$RUNNER_TEMP/runtime/bin/activate"
-          python -m pip install dist/*.whl
+          python -m pip install dist/nervstack-*.whl
           python -m pip check
           cd "$(mktemp -d)"
-          cloudreaper --help
-          cloudreaper scan --demo --output-dir bundle
+          nervstack --help
+          nervstack scan --demo --output-dir bundle
           python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
-          python -c 'from cloudreaper.api.server import app, dashboard; assert b"runScan(" in dashboard().body'
+          python -c 'from nervstack.api.server import app, dashboard; assert b"runScan(" in dashboard().body'
 
   container:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t cloudreaper:ci .
+      - run: docker build -t nervstack:ci .
       - name: Check private startup, packaged dashboard and offline demo
         run: |
-          id=$(docker run --detach --network none cloudreaper:ci)
+          id=$(docker run --detach --network none nervstack:ci)
           trap 'docker logs "$id"; docker rm -f "$id"' EXIT
           test "$(docker exec "$id" id -u)" != 0
           docker exec "$id" python -c '
@@ -54,11 +54,11 @@ jobs:
           from urllib.request import urlopen
           for _ in range(30):
               try:
-                  assert b"cloudreaper" in urlopen("http://127.0.0.1:8000/health", timeout=2).read()
+                  assert b"nervstack" in urlopen("http://127.0.0.1:8000/health", timeout=2).read()
                   break
               except OSError:
                   time.sleep(1)
           else:
               raise SystemExit("Health check timed out")
           assert b"runScan(" in urlopen("http://127.0.0.1:8000/", timeout=2).read()'
-          docker exec "$id" cloudreaper scan --demo
+          docker exec "$id" nervstack scan --demo

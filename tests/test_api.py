@@ -1,4 +1,4 @@
-"""FastAPI backend and dashboard integration tests for CloudReaper by InfraNerv."""
+"""FastAPI backend and dashboard integration tests for NervStack."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import hcl2
 import pytest
 from fastapi.testclient import TestClient
 
-from cloudreaper.api.server import app
-from cloudreaper.demo import SAMPLE_INFRA
+from nervstack.api.server import app
+from nervstack.demo import SAMPLE_INFRA
 
 client = TestClient(app)
 
@@ -19,11 +19,11 @@ def test_health_and_dashboard_html() -> None:
     """Verify /health probe and interactive dashboard HTML rendering."""
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "service": "cloudreaper", "vendor": "InfraNerv"}
+    assert health.json() == {"status": "ok", "service": "nervstack", "vendor": "InfraNerv"}
 
     page = client.get("/")
     assert page.status_code == 200
-    assert "CloudReaper by InfraNerv" in page.text
+    assert "NervStack" in page.text
     assert "runScan(true)" in page.text
 
 

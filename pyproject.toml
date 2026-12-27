@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "cloudreaper"
+name = "nervstack"
 dynamic = ["version"]
 description = "Local-first AWS FinOps analysis and reviewable Terraform recommendations"
 readme = "README.md"
@@ -53,24 +53,24 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/nerv-EvanG/cloudreaper"
-Repository = "https://github.com/nerv-EvanG/cloudreaper"
-Issues = "https://github.com/nerv-EvanG/cloudreaper/issues"
+Homepage = "https://github.com/nervstack/core"
+Repository = "https://github.com/nervstack/core"
+Issues = "https://github.com/nervstack/core/issues"
 
 [project.scripts]
-cloudreaper = "cloudreaper.cli:app"
+nervstack = "nervstack.cli:app"
 
 [tool.hatch.version]
-path = "src/cloudreaper/__init__.py"
+path = "src/nervstack/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/cloudreaper"]
+packages = ["src/nervstack"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "/src/cloudreaper/**/*.py",
-    "/src/cloudreaper/dashboard/index.html",
-    "/src/cloudreaper/demo/sample_infra/main.tf",
+    "/src/nervstack/**/*.py",
+    "/src/nervstack/dashboard/index.html",
+    "/src/nervstack/demo/sample_infra/main.tf",
     "/tests/**/*.py",
     "/deploy/aws-readonly-audit-policy.json",
     "/docs/**/*.md",

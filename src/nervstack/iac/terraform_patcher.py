@@ -12,8 +12,8 @@ from typing import Any
 
 import hcl2
 
-from cloudreaper.demo import SAMPLE_INFRA
-from cloudreaper.schemas import (
+from nervstack.demo import SAMPLE_INFRA
+from nervstack.schemas import (
     ActionType,
     MLVerdict,
     ResourceFinding,
@@ -345,7 +345,7 @@ class TerraformPatchEngine:
     @staticmethod
     def _render_removed_block(block: IndexedTerraformBlock, verdict: MLVerdict) -> str:
         return (
-            f"# CloudReaper ({verdict.workload_pattern.value}): {verdict.rationale}\n"
+            f"# NervStack ({verdict.workload_pattern.value}): {verdict.rationale}\n"
             "removed {\n"
             f"  from = {block.address}\n\n"
             "  lifecycle {\n"
@@ -360,7 +360,7 @@ class TerraformPatchEngine:
         if "tags = {" in updated_block and "AutoSchedule" not in updated_block:
             updated_block = updated_block.replace(
                 "tags = {",
-                'tags = {\n    AutoSchedule = "cloudreaper-sunday-batch"',
+                'tags = {\n    AutoSchedule = "nervstack-sunday-batch"',
                 1,
             )
 
@@ -370,7 +370,7 @@ class TerraformPatchEngine:
             provider_line = f"  provider            = {provider_val}\n"
 
         scheduler_hcl = (
-            f"\n\n# CloudReaper ({verdict.workload_pattern.value}): "
+            f"\n\n# NervStack ({verdict.workload_pattern.value}): "
             "non-destructive Sunday batch stop/start schedule\n"
             f'resource "aws_cloudwatch_event_rule" "{block.tf_name}_stop" {{\n'
             f"{provider_line}"
@@ -418,7 +418,7 @@ class TerraformPatchEngine:
             f'resource "aws_s3_bucket_lifecycle_configuration" "{block.tf_name}_abort_mpu" {{\n'
             f"  bucket = {block.address}.id\n\n"
             "  rule {\n"
-            '    id     = "cloudreaper-abort-incomplete-multipart"\n'
+            '    id     = "nervstack-abort-incomplete-multipart"\n'
             '    status = "Enabled"\n\n'
             "    abort_incomplete_multipart_upload {\n"
             "      days_after_initiation = 7\n"

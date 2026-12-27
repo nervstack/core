@@ -1,6 +1,7 @@
 version: 1
 organization: InfraNerv
 excluded_tags:
+  NervStackIgnore: ["true", "1", "yes"]
   ReaperIgnore: ["true", "1", "yes"]
   DisasterRecovery: ["true", "warm-standby"]
 protected_environments:

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from botocore.client import BaseClient
 
-from cloudreaper.scanners.base import (
+from nervstack.scanners.base import (
     BaseScanner,
     create_boto_client,
     extract_tags,
     paginate_sync,
 )
-from cloudreaper.schemas import ResourceFinding, ResourceType
+from nervstack.schemas import ResourceFinding, ResourceType
 
 RDS_STORAGE_GB_MONTHLY_USD = 0.115
 SKIPPED_DB_STATUSES = {"deleting", "stopped", "failed"}

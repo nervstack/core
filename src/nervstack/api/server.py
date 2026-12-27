@@ -1,4 +1,4 @@
-"""FastAPI backend for CloudReaper by InfraNerv."""
+"""FastAPI backend for NervStack."""
 
 from __future__ import annotations
 
@@ -9,18 +9,18 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from cloudreaper import __version__
-from cloudreaper.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
-from cloudreaper.cli import _build_settings, _execute_scan, _terraform_dir, _write_pr_bundle
-from cloudreaper.demo import SAMPLE_INFRA
-from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
-from cloudreaper.schemas import ScanReport, TerraformPatch
-from cloudreaper.storage.lakehouse import FinOpsLakehouse
+from nervstack import __version__
+from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
+from nervstack.cli import _build_settings, _execute_scan, _terraform_dir, _write_pr_bundle
+from nervstack.demo import SAMPLE_INFRA
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.schemas import ScanReport, TerraformPatch
+from nervstack.storage.lakehouse import FinOpsLakehouse
 
 _DASHBOARD_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
 
 app = FastAPI(
-    title="CloudReaper API",
+    title="NervStack API",
     description="FinOps telemetry lakehouse, hybrid ML workload detector, and Terraform patch API.",
     version=__version__,
 )
@@ -39,7 +39,7 @@ async def aws_scan_error(
 
 
 class ScanRequest(BaseModel):
-    """Request body for triggering a CloudReaper scan."""
+    """Request body for triggering a NervStack scan."""
 
     demo: bool = True
     regions: list[str] | None = None
@@ -63,16 +63,16 @@ class PatchApplyRequest(BaseModel):
 @app.get("/health")
 def health() -> dict[str, str]:
     """Health check endpoint."""
-    return {"status": "ok", "service": "cloudreaper", "vendor": "InfraNerv"}
+    return {"status": "ok", "service": "nervstack", "vendor": "InfraNerv"}
 
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard() -> HTMLResponse:
-    """Serve the interactive CloudReaper FinOps & Terraform patch dashboard."""
+    """Serve the interactive NervStack FinOps & Terraform patch dashboard."""
     if _DASHBOARD_PATH.exists():
         return HTMLResponse(content=_DASHBOARD_PATH.read_text(encoding="utf-8"))
     return HTMLResponse(
-        content="<h1>CloudReaper by InfraNerv</h1><p>Dashboard asset missing.</p>",
+        content="<h1>NervStack</h1><p>Dashboard asset missing.</p>",
         status_code=200,
     )
 

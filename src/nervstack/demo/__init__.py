@@ -1,4 +1,4 @@
-"""Synthetic, offline AWS and Terraform examples bundled with CloudReaper."""
+"""Synthetic, offline AWS and Terraform examples bundled with NervStack."""
 
 from pathlib import Path
 

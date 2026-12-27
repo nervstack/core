@@ -65,7 +65,7 @@ class AWSReadOnlyViolation(Exception):
     def __init__(self, service: str, operation: str) -> None:
         self.service = service
         self.operation = operation
-        super().__init__(f"CloudReaper read-only policy blocked {service}:{operation}")
+        super().__init__(f"NervStack read-only policy blocked {service}:{operation}")
 
 
 class AWSScanInProgress(Exception):
@@ -79,7 +79,7 @@ _scan_lock = Lock()
 def exclusive_aws_access() -> Iterator[None]:
     """Keep CLI/API scans and identity checks out of each other's AWS environment."""
     if not _scan_lock.acquire(blocking=False):
-        raise AWSScanInProgress("Another CloudReaper AWS scan or identity check is in progress")
+        raise AWSScanInProgress("Another NervStack AWS scan or identity check is in progress")
     try:
         yield
     finally:
@@ -140,7 +140,7 @@ class AWSExecutionPool:
     def __init__(self, max_workers: int = 16, max_concurrency: int = 24) -> None:
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
-            thread_name_prefix="cloudreaper-aws",
+            thread_name_prefix="nervstack-aws",
         )
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self.warnings: list[ScanWarning] = []

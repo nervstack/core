@@ -1,6 +1,6 @@
 # Security policy
 
-CloudReaper is a development preview. Fixes target current development code.
+NervStack is a development preview. Fixes target current development code.
 No released version has a production support commitment or guaranteed backports.
 
 ## Report privately
@@ -22,7 +22,7 @@ disclosure privately with the maintainer.
 The [AWS runtime](docs/architecture.md#read-only-aws-execution) denies
 unlisted application SDK operations before transmission. Use a dedicated
 least-privilege identity and review all effective grants independently.
-CloudReaper never installs the example IAM policy. The guard assumes trusted
+NervStack never installs the example IAM policy. The guard assumes trusted
 application code, SDK models, dependencies, credential configuration and
 host. It cannot constrain arbitrary Python code or protect a compromised
 process. It provides no authorization for local file writes or Terraform

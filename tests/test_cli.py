@@ -1,4 +1,4 @@
-"""CLI integration tests for CloudReaper by InfraNerv."""
+"""CLI integration tests for NervStack."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from cloudreaper.cli import app
-from cloudreaper.demo import SAMPLE_INFRA
+from nervstack.cli import app
+from nervstack.demo import SAMPLE_INFRA
 
 runner = CliRunner()
 
@@ -40,7 +40,7 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
         ],
     )
     assert scan_res.exit_code == 0, scan_res.output
-    assert "CloudReaper" in scan_res.output
+    assert "NervStack" in scan_res.output
     assert (pr_dir / "patches.json").exists()
     assert (pr_dir / "remediation.patch").exists()
     assert (pr_dir / "PR_SUMMARY.md").exists()
@@ -59,8 +59,8 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
 
     ddl_res = runner.invoke(
         app,
-        ["export-ddl", "--bucket", "infranerv-finops-lake", "--database", "cloudreaper_finops"],
+        ["export-ddl", "--bucket", "nervstack-finops-lake", "--database", "nervstack_finops"],
     )
     assert ddl_res.exit_code == 0, ddl_res.output
     assert "CREATE EXTERNAL TABLE IF NOT EXISTS" in ddl_res.output
-    assert "infranerv-finops-lake" in ddl_res.output
+    assert "nervstack-finops-lake" in ddl_res.output

@@ -11,18 +11,50 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cloudreaper.api.server import app as api
-from cloudreaper.cli import app
-from cloudreaper.demo import SAMPLE_INFRA
+from nervstack.api.server import app as api
+from nervstack.cli import app
+from nervstack.config import Settings
+from nervstack.demo import SAMPLE_INFRA
+from nervstack.policy import NervStackPolicy
 
 
 def test_installed_entry_points() -> None:
-    package = distribution("cloudreaper")
-    (cli,) = package.entry_points.select(group="console_scripts", name="cloudreaper")
+    package = distribution("nervstack")
+    (cli,) = package.entry_points.select(group="console_scripts", name="nervstack")
     assert cli.load() is app
     assert package.version == api.version
     assert package.metadata["License-Expression"] == "Apache-2.0"
     assert set(package.metadata.get_all("License-File", [])) == {"LICENSE", "NOTICE"}
+
+
+def test_settings_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLOUDREAPER_DUCKDB_PATH", "data/old.duckdb")
+    monkeypatch.setenv("NERVSTACK_MAX_CONCURRENCY", "3")
+    Path(".env").write_text("NERVSTACK_MAX_WORKER_THREADS=4\n", encoding="utf-8")
+    settings = Settings()
+    assert (settings.max_concurrency, settings.max_worker_threads) == (3, 4)
+    assert settings.data_dir == Path("data/nervstack")
+    assert settings.duckdb_path == settings.data_dir / "nervstack.duckdb"
+    assert settings.parquet_dir == settings.data_dir / "lake"
+
+
+def test_workspace_policy_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    defaults = NervStackPolicy.load()
+    assert defaults.excluded_tags["NervStackIgnore"] == defaults.excluded_tags["ReaperIgnore"]
+    legacy = Path(".cloudreaper.yaml")
+    original = "excluded_name_prefixes: [keep-]\n"
+    legacy.write_text(original, encoding="utf-8")
+    assert NervStackPolicy.load().excluded_name_prefixes == ["keep-"]
+    runner = CliRunner()
+    result = runner.invoke(app, ["policy-check", "--json"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["excluded_name_prefixes"] == ["keep-"]
+    Path(".nervstack.yaml").write_text("excluded_name_prefixes: [new-]\n", encoding="utf-8")
+    assert NervStackPolicy.load().excluded_name_prefixes == ["new-"]
+    assert NervStackPolicy.load(legacy).excluded_name_prefixes == ["keep-"]
+    assert legacy.read_text(encoding="utf-8") == original
 
 
 def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -54,7 +86,7 @@ def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     patches = json.loads((bundle / "patches.json").read_text(encoding="utf-8"))
     assert len(patches) == 8
     assert {Path(p["target_file"]) for p in patches} == {Path("sample_infra/main.tf")}
-    assert (tmp_path / "cloudreaper.duckdb").is_file()
+    assert (tmp_path / "nervstack.duckdb").is_file()
     assert list((tmp_path / "lake").rglob("*.parquet"))
 
 

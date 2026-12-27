@@ -13,9 +13,9 @@ from typing import Any, TypeVar
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
-from cloudreaper.config import Settings, get_settings
-from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
-from cloudreaper.schemas import MetricSeries, ResourceFinding, ResourceType
+from nervstack.config import Settings, get_settings
+from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
+from nervstack.schemas import MetricSeries, ResourceFinding, ResourceType
 
 logger = logging.getLogger(__name__)
 
