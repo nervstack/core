@@ -7,7 +7,7 @@ This local AWS preview combines inventory, CloudWatch
 signals and policy checks to explain recommendations, estimate monthly costs
 and preview Terraform changes. No hosted service is required.
 
-> **Development preview · Use synthetic data in an isolated environment.**
+> **Community Alpha candidate · 0.1.0 · Unpublished.** Use synthetic data in a private environment.
 > Findings never authorize production changes. The detector requires complete
 > hourly telemetry for at least seven days. All EBS snapshots are protected.
 > Keep the authenticated API on loopback in a private environment.
@@ -17,8 +17,7 @@ and preview Terraform changes. No hosted service is required.
 [Development](docs/development.md) · [Roadmap](docs/roadmap.md) ·
 [Security](SECURITY.md)
 
-Repository target [nervstack/core](https://github.com/nervstack/core) ·
-Planned domain `https://nervstack.com`. Use the source checkout for this preview.
+Use an authorized source checkout or a maintainer-verified local wheel.
 
 ## Why investigate idle resources?
 
@@ -35,14 +34,18 @@ Upgrading an existing workspace? Read the [migration guide](docs/development.md#
 before starting the CLI or dashboard. Settings now use `NERVSTACK_` and
 the default data directory is separate from earlier scans.
 
-From the source checkout, use Python 3.11+ and a POSIX shell. Installation
-needs access to dependencies. The synthetic demo runs offline without AWS
+The release checks target CPython 3.11–3.14 on Linux x86-64. Other hosts
+remain unverified. From a clean source checkout in a POSIX shell, installation
+needs a patched pip with `--python` support and access to dependencies.
+The synthetic demo runs offline without AWS
 credentials or the Terraform executable.
 
 ```sh
-python3 -m venv .venv-nervstack
+python3 -m venv --without-pip .venv-nervstack
+python3 -m pip --python .venv-nervstack/bin/python install -c constraints/linux.txt pip
 . .venv-nervstack/bin/activate
-python -m pip install .
+python -m pip install -c constraints/linux.txt --build-constraint constraints/linux.txt .
+nervstack --version
 nervstack --help
 work=$(mktemp -d)
 cd "$work" || exit 1
@@ -61,7 +64,9 @@ The report shows service totals, ranked findings and scan trends. Review
 `nervstack patch --demo` runs a scan and displays unified diffs. Use
 `--tf-dir` to read a synthetic workspace and `--output-dir` to export a
 review bundle. NervStack never rewrites Terraform source or runs Terraform.
-The CLI no longer accepts `--apply`. API clients should use
+Outside demo mode, matching requires explicit `--tf-dir`. Existing data and
+bundle directories must be private (0700 on POSIX). The CLI no longer
+accepts `--apply`. API clients should use
 `POST /api/patches/preview` and omit the old `apply` field. Cached API previews
 and exports expire 15 minutes after scan start. They recheck local policy
 and source only. Run a new scan to refresh AWS evidence.
@@ -144,7 +149,9 @@ NervStack checks each AWS operation against a fixed
 [service and operation inventory](docs/architecture.md#read-only-aws-execution)
 before the SDK sends it. Unknown services, unlisted reads and writes fail
 locally even with broader credentials. Only the isolated Moto seeder writes
-synthetic resources. Demo scanners use the same guard. Run one scan at a time.
+synthetic resources. Demo scanners use the same guard. Run one scan at a
+time. Live account testing is deferred to
+[controlled maintainer validation](docs/development.md#deferred-aws-validation).
 
 Use independent least-privilege IAM. The [example policy](deploy/aws-readonly-audit-policy.json)
 is for review only. Offline tests do not establish live AWS behavior or

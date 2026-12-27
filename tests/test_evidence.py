@@ -318,7 +318,8 @@ def test_snapshot_cannot_be_overridden(gp2_volume, tmp_path: Path, action):
 def test_policy_covers_every_action_and_handles_optional_names(instance):
     policy = NervStackPolicy.load()
     assert set(policy.blocked_actions_in_protected_env) == set(ActionType) - {ActionType.NO_ACTION}
-    assert policy == NervStackPolicy()
+    example = Path(__file__).resolve().parents[1] / ".nervstack.yaml"
+    assert policy == NervStackPolicy() == NervStackPolicy.load(example)
     instance.tags["Environment"] = "production"
     verdict = WorkloadDetector().classify_resource(instance, None)
     for action in policy.blocked_actions_in_protected_env:
@@ -326,3 +327,60 @@ def test_policy_covers_every_action_and_handles_optional_names(instance):
         findings, verdicts, _ = enforce_policy_guardrails([instance], [inconsistent], policy)
         assert findings[0].estimated_monthly_savings_usd == 0
         assert verdicts[0].evidence_status == "protected"
+
+
+def test_feature_reuse_is_local_bounded_and_follows_validation(instance, series):
+    detector = WorkloadDetector()
+    features = Mock(wraps=detector.extract_features)
+    detector.extract_features = features
+    rows = [instance.model_copy(update={"resource_id": f"i-{i}"}) for i in range(5)]
+    rows[-1].region = "us-west-2"
+    samples = {
+        f.resource_id: series.model_copy(
+            update={
+                "resource_id": f.resource_id,
+                "region": f.region,
+            }
+        )
+        for f in rows
+    }
+    samples["i-2"].collection_complete = False
+    samples["i-3"].values = [1.0] * 168
+    rows[1].tags = {"Backup": "yes"}
+    for repeat in (1, 2):
+        _, verdicts = detector.analyze_findings(rows, samples, observation_time=END)
+        assert features.call_count == 3 * repeat
+        assert [v.evidence_status for v in verdicts] == [
+            "observed",
+            "protected",
+            "insufficient",
+            "observed",
+            "observed",
+        ]
+        assert all(v.recommended_action == "no_action" for v in verdicts)
+
+
+@pytest.mark.parametrize("bad", [2**53 + 1, True, float("inf")])
+def test_invalid_raw_measurement_cannot_be_rounded_into_evidence(instance, series, bad):
+    received = collect(
+        instance, {"MetricDataResults": [result(series, Values=[bad, *series.values[1:]])]}
+    )
+    assert len(received.values) == 167
+    assert_insufficient(instance, received)
+
+
+def test_pagination_without_progress_stops(instance, series):
+    page = result(series, Timestamps=[END], Values=[0])
+    received = collect(instance, {"MetricDataResults": [page], "NextToken": "more"})
+    assert not received.timestamps
+    assert_insufficient(instance, received)
+
+
+@pytest.mark.parametrize(
+    "tags", [{"Replica": "yes"}, {"Role": "read-replica"}, {"ReadReplica": "1"}]
+)
+def test_attached_replica_blocks_gp3(gp2_volume, tags):
+    gp2_volume.metadata["instance_tags"].update(tags)
+    rows, verdicts = WorkloadDetector().analyze_findings([gp2_volume], {})
+    assert verdicts[0].evidence_status == "protected"
+    assert not rows[0].estimated_monthly_savings_usd

@@ -71,7 +71,7 @@ def directory(
                 if info.st_uid != os.geteuid() or info.st_mode & 0o002:
                     raise PathError("Use an operator-owned directory without public write access.")
                 if private and info.st_mode & 0o077:
-                    raise PathError("Use a private data directory (0700).")
+                    raise PathError("Use a private directory (0700).")
             if not protected:
                 if info.st_uid not in {0, os.geteuid(), system_owner} or (
                     info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX

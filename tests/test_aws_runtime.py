@@ -43,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch: pytest.MonkeyPatch) -> Mock:
+def offline(monkeypatch: pytest.MonkeyPatch, isolated_operator) -> Mock:
     for name in list(os.environ):
         if name.startswith("AWS_"):
             monkeypatch.delenv(name)

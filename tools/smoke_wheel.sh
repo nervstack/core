@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Pass the absolute path of the checked output directory. Leave it untouched.
+set -euo pipefail
+constraints="$PWD/constraints/linux.txt"
+wheel=("$1"/nervstack-*.whl)
+test "${#wheel[@]}" = 1
+work=$(mktemp -d)
+runtime=$(mktemp -d "${RUNNER_TEMP:-$work}/runtime.XXXXXXXX")
+trap 'rm -rf -- "$runtime" "$work"' EXIT
+python -m venv --without-pip "$runtime"
+python -m pip --python "$runtime/bin/python" install -c "$constraints" pip
+source "$runtime/bin/activate"
+cd "$work"
+unset PYTHONPATH
+python -m pip install --only-binary=:all: -c "$constraints" "${wheel[0]}"
+python -m pip check
+python - <<'PY'
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+import nervstack
+from nervstack.api.server import app, dashboard, script, stylesheet
+from nervstack.demo import SAMPLE_INFRA
+assert Path(nervstack.__file__).is_relative_to(sys.prefix)
+assert app.version == nervstack.__version__
+assert all(find_spec(n) is None for n in ("ruff", "pytest", "twine", "pip_audit", "hatchling", "setuptools"))
+assert b"/dashboard.js" in dashboard().body and b"runScan(" in script().body and stylesheet().body
+Path("original").write_bytes((SAMPLE_INFRA / "main.tf").read_bytes())
+PY
+nervstack --help
+test "$(nervstack --version)" = "nervstack $(python -c 'import nervstack; print(nervstack.__version__)')"
+nervstack policy-check --json
+nervstack doctor --demo --json
+nervstack scan --demo --output-dir bundle
+# Reinstall the same candidate to check the upgrade path and retained history.
+python -m pip install --upgrade --force-reinstall --no-deps "${wheel[0]}"
+python -m pip check
+nervstack report --json > report.json
+nervstack patch --demo
+python - <<'PY'
+import json
+from collections import Counter
+from pathlib import Path
+from nervstack.demo import SAMPLE_INFRA
+report = json.loads(Path("report.json").read_text())
+trend, = report["scan_trend"]
+assert trend["account_mode"] == "demo" and trend["total_monthly_spend_usd"] == 1260.99
+assert trend["total_potential_savings_usd"] == 0
+assert Counter(r["evidence_status"] for r in report["top_offenders"]) == {
+    "observed": 4, "protected": 3, "insufficient": 3,
+}
+assert json.loads(Path("bundle/patches.json").read_text()) == []
+assert not Path("bundle/remediation.patch").read_bytes()
+assert (SAMPLE_INFRA / "main.tf").read_bytes() == Path("original").read_bytes()
+PY

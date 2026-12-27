@@ -1,8 +1,26 @@
 """Offline inventory shared by evidence and proposal regressions."""
 
+import os
+
 import pytest
 
+from nervstack.config import get_settings
 from nervstack.schemas import ResourceFinding, ResourceType
+
+
+@pytest.fixture(autouse=True)
+def isolated_operator(tmp_path, monkeypatch):
+    """Never use operator AWS settings, policy, .env or storage while testing."""
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith(("AWS_", "NERVSTACK_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture

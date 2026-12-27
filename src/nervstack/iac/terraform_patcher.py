@@ -32,6 +32,8 @@ from nervstack.schemas import (
     TerraformPatch,
 )
 
+_REVIEW_GUIDANCE = "Review identity, performance, dependencies and recovery with the owner."
+
 _HEADER_RE = re.compile(
     r'^\s*resource\s+"(?P<tf_type>[A-Za-z0-9_-]+)"\s+"(?P<tf_name>[A-Za-z0-9_-]+)"\s*\{'
 )
@@ -285,9 +287,13 @@ class TerraformPatchEngine:
         return updated if count == 1 else None
 
     @classmethod
-    def is_gp3_preview(cls, patch: TerraformPatch) -> bool:
+    def is_gp3_preview(cls, patch: TerraformPatch, finding: ResourceFinding | None = None) -> bool:
         """Reject legacy actions and substituted HCL at preview and export boundaries."""
-        if patch.action_type != ActionType.UPGRADE_GP3:
+        if (
+            patch.action_type != ActionType.UPGRADE_GP3
+            or patch.rollback_steps != [_REVIEW_GUIDANCE]
+            or patch.risk_level != RiskLevel.MEDIUM
+        ):
             return False
         spans = cls._extract_block_spans(patch.original_hcl)
         if len(spans) != 1:
@@ -310,6 +316,17 @@ class TerraformPatchEngine:
             or patch.proposed_hcl != cls._gp3_hcl(raw, size)
         ):
             return False
+        if finding is not None:
+            tags = cls._extract_tags_dict(attrs.get("tags"))
+            if (
+                finding.resource_id != patch.finding_id
+                or size != finding.metadata.get("size_gb")
+                or _unquote(attrs.get("availability_zone"))
+                != finding.metadata.get("availability_zone")
+                or _unquote(tags.get("Name")) != finding.name
+                or any(_unquote(value) != finding.tags.get(key) for key, value in tags.items())
+            ):
+                return False
         after = cls._build_ast_lookup(_check_syntax(patch.proposed_hcl)).get((kind, name), {})
         return (
             _unquote(after.get("type")) == "gp3"
@@ -364,9 +381,7 @@ class TerraformPatchEngine:
             unified_diff=unified_diff,
             monthly_savings_usd=amount,
             risk_level=RiskLevel.MEDIUM,
-            rollback_steps=[
-                "Review identity, performance, dependencies and recovery with the owner."
-            ],
+            rollback_steps=[_REVIEW_GUIDANCE],
         )
 
         # Confirm the full .tf file still parses cleanly with this patch applied

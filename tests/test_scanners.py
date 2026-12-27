@@ -191,7 +191,7 @@ def test_cloudwatch_fetcher_batching_and_chronological_order(
         )
         all_findings = [*ec2, *rds, *net]
         series_map = await CloudWatchMetricsFetcher(settings=demo_settings).fetch_for_findings(
-            all_findings, lookback_days=14
+            all_findings, lookback_days=14, end_time=seeded_aws.metric_end
         )
         vals = {rid: s.values for rid, s in series_map.items()}
         times = {rid: s.timestamps for rid, s in series_map.items()}
@@ -570,3 +570,26 @@ def test_structural_lookups_propagate_guard_violations(demo_settings):
     scanner = NetworkS3Scanner(settings=demo_settings)
     with pytest.raises(AWSReadOnlyViolation):
         scanner._resolve_bucket_region(client, "bucket")
+
+
+@pytest.mark.parametrize("token", [0, "", " ", False])
+def test_invalid_continuation_is_not_confirmed_absence(demo_settings, token):
+    client = _client()
+    client.describe_target_groups.return_value = {"TargetGroups": [], "NextMarker": token}
+    scanner = NetworkS3Scanner(settings=demo_settings)
+    assert scanner._count_registered_targets(client, "lb") is None
+
+
+def test_failed_commitment_lookup_is_unknown(monkeypatch):
+    from nervstack.scanners import commitments
+
+    monkeypatch.setattr(commitments, "create_boto_client", Mock(side_effect=_error()))
+    result = commitments.CommitmentAdvisor().analyze([], [])
+    assert result["coh_recommendations_count"] is None
+    assert result["savings_plans_coverage_pct"] is None
+
+
+def test_demonstration_uses_one_closed_hour_across_rollover():
+    anchor = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    with synthetic_aws(end_time=anchor + timedelta(minutes=59)) as seeded:
+        assert seeded.metric_end == anchor

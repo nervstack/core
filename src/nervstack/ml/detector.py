@@ -7,6 +7,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 
 import numpy as np
 from sklearn.ensemble import IsolationForest
@@ -73,12 +74,20 @@ class WorkloadDetector:
     ) -> tuple[list[ResourceFinding], list[MLVerdict]]:
         """Classify observations separately from eligibility for an action."""
         anchor = observation_time or utc_now()
+
+        # Only reuse pure calculations on identical, independently validated inputs.
+        # Never retain evidence or model outputs between scans.
+        @lru_cache(maxsize=64)
+        def features(region: str, values: tuple[float, ...], threshold: float) -> SignalFeatures:
+            return self.extract_features(values, threshold)
+
         updated = []
         verdicts = []
         for finding in findings:
             verdict = self.classify_resource(
                 finding,
                 metrics_map.get(finding.resource_id),
+                _features=features,
                 observation_time=anchor,
                 lookback_days=lookback_days,
             )
@@ -106,6 +115,7 @@ class WorkloadDetector:
         *,
         observation_time: datetime | None = None,
         lookback_days: int | None = None,
+        _features=None,
     ) -> MLVerdict:
         """Check collection integrity before running hourly statistical models."""
         kind = finding.resource_type
@@ -122,14 +132,18 @@ class WorkloadDetector:
         issue = telemetry_issue(finding, series, observation_time or utc_now(), lookback_days)
         if issue or series is None:
             verdict = self._defer(finding, issue or "Missing telemetry.")
-        elif kind == ResourceType.EC2_INSTANCE:
-            verdict = self._classify_ec2(
-                finding, self.extract_features(series.values, EC2_ZOMBIE_MEAN_MAX)
-            )
-        elif kind == ResourceType.RDS_INSTANCE:
-            verdict = self._classify_rds(finding, self.extract_features(series.values, 0.05))
         else:
-            verdict = self._classify_nat_gateway(finding, self.extract_features(series.values, 1.0))
+            classify, threshold = {
+                ResourceType.EC2_INSTANCE: (self._classify_ec2, EC2_ZOMBIE_MEAN_MAX),
+                ResourceType.RDS_INSTANCE: (self._classify_rds, 0.05),
+                ResourceType.NAT_GATEWAY: (self._classify_nat_gateway, 1.0),
+            }[kind]
+            features = (
+                _features(finding.region, tuple(series.values), threshold)
+                if _features
+                else self.extract_features(series.values, threshold)
+            )
+            verdict = classify(finding, features)
         if kind == ResourceType.NAT_GATEWAY:
             endpoint = finding.metadata.get("has_s3_gateway_endpoint")
             verdict.rationale += (

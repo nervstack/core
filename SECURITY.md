@@ -29,7 +29,10 @@ process. It provides no authorization for local file writes or Terraform
 deployment.
 
 Use synthetic data in an isolated, unprivileged environment without
-credentials or sensitive mounts.
+credentials or sensitive mounts. Keep storage and review bundles private
+(0700 on POSIX). Treat every saved diff and report as sensitive historical
+data. Stop release preparation if secret scanning finds a real credential
+or confidential artifact and notify the owner privately with redacted evidence.
 Use the [local launcher](README.md#optional-local-dashboard) with a private
 bearer token and separate operator-controlled directories. Never forward
 the loopback port. Stop the server after use. See [known limitations](docs/limitations.md).

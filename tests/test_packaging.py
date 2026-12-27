@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from nervstack import cli
@@ -92,7 +93,28 @@ def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert list((tmp_path / "lake").rglob("*.parquet"))
 
 
-def test_cli_rejects_apply_before_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_version_is_offline(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    unexpected = Mock(side_effect=AssertionError("Version should not initialize a scan"))
+    for name in ("get_settings", "create_boto_client", "FinOpsLakehouse"):
+        monkeypatch.setattr(cli, name, unexpected)
+    result = CliRunner().invoke(app, ["--version"])
+    assert result.exit_code == 0
+    assert result.stdout.strip() == f"nervstack {distribution('nervstack').version}"
+    unexpected.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("color", [False, True])
+def test_cli_rejects_apply_before_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, color: bool
+) -> None:
+    # Rich may style the two hyphens separately on CI. Check the visible option name.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if color:
+        monkeypatch.setenv("FORCE_COLOR", "1")
+    else:
+        monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.chdir(tmp_path)
     before = (SAMPLE_INFRA / "main.tf").read_bytes()
     unexpected = Mock(side_effect=AssertionError("No scan, storage or export expected"))
@@ -102,11 +124,75 @@ def test_cli_rejects_apply_before_work(tmp_path: Path, monkeypatch: pytest.Monke
     runner = CliRunner()
     help_result = runner.invoke(app, ["patch", "--help"])
     assert help_result.exit_code == 0
-    assert "Preview" in help_result.output and "--apply" not in help_result.output
+    help_text = Text.from_ansi(help_result.output).plain
+    assert "Preview" in help_text and "--apply" not in help_text
     for options in ([], ["--tf-dir", ".", "--output-dir", "bundle"]):
         result = runner.invoke(app, ["patch", "--demo", "--apply", *options])
         assert result.exit_code == 2
-        assert "--apply" in result.output
+        assert "--apply" in Text.from_ansi(result.output).plain
     unexpected.assert_not_called()
     assert not list(tmp_path.iterdir())
     assert (SAMPLE_INFRA / "main.tf").read_bytes() == before
+
+
+def test_release_manifest_and_runtime_dependencies():
+    import tomllib
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    manifest = set(project["tool"]["hatch"]["build"]["only-include"])
+    assets = {
+        "src/nervstack/dashboard/index.html",
+        "src/nervstack/dashboard/dashboard.css",
+        "src/nervstack/dashboard/dashboard.js",
+        "src/nervstack/demo/sample_infra/main.tf",
+    }
+    sources = {p.relative_to(root).as_posix() for p in (root / "src/nervstack").rglob("*.py")}
+    assert manifest == sources | assets
+    context = (root / ".dockerignore").read_text().splitlines()
+    assert context[1] == "**"
+    assert set(context[2:]) == {
+        "!" + path
+        for path in manifest
+        | {
+            "README.md",
+            "pyproject.toml",
+            "LICENSE",
+            "NOTICE",
+            "constraints/linux.txt",
+        }
+    }
+    pins = {}
+    for line in (root / "constraints/linux.txt").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        item = Requirement(line)
+        if item.marker and not item.marker.evaluate():
+            continue
+        key = canonicalize_name(item.name)
+        (spec,) = item.specifier
+        assert key not in pins and spec.operator == "==" and "*" not in spec.version
+        pins[key] = spec.version
+    runtime = project["project"]["dependencies"]
+    extras = project["project"]["optional-dependencies"]
+    for dependency in (
+        runtime + extras["dev"] + extras["release"] + project["build-system"]["requires"]
+    ):
+        requirement = Requirement(dependency)
+        assert pins[canonicalize_name(requirement.name)] in requirement.specifier
+    assert not {"pytest", "ruff", "pip-audit", "twine", "pygithub", "hatchling"} & {
+        Requirement(d).name for d in runtime
+    }
+
+
+def test_checker_requires_clean_output_and_release_metadata(tmp_path):
+    from tools.check_release import metadata, verify
+
+    (tmp_path / "stale.whl").touch()
+    with pytest.raises(ValueError, match="only one"):
+        verify(tmp_path)
+    with pytest.raises(ValueError, match="identity"):
+        metadata(b"Name: other\nVersion: 0.1.0\n")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -166,8 +166,10 @@ class FinOpsLakehouse:
         make_directory(self.duckdb_path.parent)
         wal = self.duckdb_path.with_name(self.duckdb_path.name + ".wal")
         new_files = [path for path in (self.duckdb_path, wal) if not path.exists()]
+        # Bound parallel index construction during the atomic telemetry insert.
         self._conn = duckdb.connect(
-            str(self.duckdb_path), config={"enable_external_access": False, "temp_directory": ""}
+            str(self.duckdb_path),
+            config={"enable_external_access": False, "temp_directory": "", "threads": 1},
         )
         try:
             self.initialize_schema()
@@ -286,6 +288,14 @@ class FinOpsLakehouse:
             "ALTER TABLE verdicts ADD COLUMN IF NOT EXISTS evidence_status "
             "VARCHAR DEFAULT 'unverified'"
         )
+        # A smaller replacement can drop entire partitions. Remember only keys
+        # until the next successful export, including across a close or retry.
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS replaced_partitions (
+                scan_id VARCHAR, day_key VARCHAR, partition_key VARCHAR,
+                PRIMARY KEY (scan_id, day_key, partition_key)
+            )
+        """)
         self._conn.execute("""
             CREATE OR REPLACE TEMP VIEW reviewed_findings AS
             WITH joined AS (
@@ -309,21 +319,31 @@ class FinOpsLakehouse:
             ) FROM joined
         """)
 
-    def _upsert_arrow_table(self, target_table: str, arrow_table: pa.Table) -> int:
-        """Register a PyArrow Table zero-copy in DuckDB and upsert into target_table."""
-        if target_table not in {"scans", "findings", "metrics", "verdicts"}:
+    def _insert_arrow(self, target: str, data: pa.Table | pa.RecordBatchReader) -> None:
+        if target not in {"scans", "findings", "metrics", "verdicts"}:
             raise ValueError("Invalid ingestion table.")
-        if arrow_table.num_rows == 0:
-            return 0
-        staging_view = f"_staging_{target_table}"
-        self._conn.register(staging_view, arrow_table)
-        try:
-            self._conn.execute(
-                f"INSERT OR REPLACE INTO {target_table} SELECT * FROM {staging_view}"  # noqa: S608
-            )
-        finally:
-            self._conn.unregister(staging_view)
-        return int(arrow_table.num_rows)
+        # A named view would need unregistering inside an aborted transaction.
+        self._conn.from_arrow(data).insert_into(target)
+
+    @staticmethod
+    def _metric_batches(
+        scan_id: str, metrics: Mapping[str, MetricSeries]
+    ) -> Iterator[pa.RecordBatch]:
+        """Stream one series at a time without materializing a dict per point."""
+        for series in metrics.values():
+            count = len(series.timestamps)
+            if count:
+                yield pa.RecordBatch.from_arrays(
+                    [
+                        pa.repeat(scan_id, count),
+                        pa.repeat(series.resource_id, count),
+                        pa.repeat(series.metric_name, count),
+                        pa.repeat(series.unit, count),
+                        pa.array(series.timestamps, type=pa.timestamp("us", tz="UTC")),
+                        pa.array(series.values, type=pa.float64()),
+                    ],
+                    schema=METRICS_ARROW_SCHEMA,
+                )
 
     def ingest_report(
         self,
@@ -339,6 +359,20 @@ class FinOpsLakehouse:
         findings, verdicts, _ = enforce_policy_guardrails(
             report.findings, report.verdicts, policy or NervStackPolicy()
         )
+        inventory = {f.resource_id: f for f in findings}
+        if len(inventory) != len(findings):
+            raise PathError("Ambiguous resource IDs. Scan each region separately.")
+        metrics = metrics_map or {}
+        for key, series in metrics.items():
+            _partition(series.metric_name)
+            finding = inventory.get(key)
+            if (
+                not finding
+                or key != series.resource_id
+                or (series.region is not None and finding.region != series.region)
+                or len(series.values) != len(series.timestamps)
+            ):
+                raise ValueError("Missing or inconsistent metric identity or alignment.")
         amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in findings}
         scans_table = pa.Table.from_pylist(
             [
@@ -393,34 +427,40 @@ class FinOpsLakehouse:
         ]
         verdicts_table = pa.Table.from_pylist(verdict_rows, schema=VERDICTS_ARROW_SCHEMA)
 
-        metric_rows: list[dict[str, Any]] = []
-        if metrics_map:
-            for series in metrics_map.values():
-                for ts, val in zip(series.timestamps, series.values, strict=True):
-                    metric_rows.append(
-                        {
-                            "scan_id": scan_id,
-                            "resource_id": series.resource_id,
-                            "metric_name": _partition(series.metric_name),
-                            "unit": series.unit,
-                            "ts": ts,
-                            "val": float(val),
-                        }
-                    )
-        metrics_table = pa.Table.from_pylist(metric_rows, schema=METRICS_ARROW_SCHEMA)
-
+        # A re-ingest replaces one entire snapshot. Row upserts left stale verdicts,
+        # findings and metrics behind when the second collection was smaller.
         self._conn.execute("BEGIN TRANSACTION")
         try:
-            self._upsert_arrow_table("scans", scans_table)
-            n_findings = self._upsert_arrow_table("findings", findings_table)
-            n_verdicts = self._upsert_arrow_table("verdicts", verdicts_table)
-            n_metrics = self._upsert_arrow_table("metrics", metrics_table)
-            self._conn.execute("DELETE FROM terraform_patches WHERE scan_id = ?", [scan_id])
+            previous = self._conn.execute(
+                "SELECT account_mode FROM scans WHERE scan_id = ?", [scan_id]
+            ).fetchone()
+            if previous:
+                if previous[0] != report.account_mode:
+                    raise ValueError("Scan ID already belongs to another account mode.")
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO replaced_partitions
+                    SELECT DISTINCT scan_id, scan_date, region FROM findings WHERE scan_id = ?
+                    UNION
+                    SELECT DISTINCT scan_id, '', metric_name FROM metrics WHERE scan_id = ?
+                    """,
+                    [scan_id, scan_id],
+                )
+                for table in ("scans", "findings", "verdicts", "metrics", "terraform_patches"):
+                    self._conn.execute(f"DELETE FROM {table} WHERE scan_id = ?", [scan_id])  # noqa: S608
+            self._insert_arrow("scans", scans_table)
+            self._insert_arrow("findings", findings_table)
+            self._insert_arrow("verdicts", verdicts_table)
+            if metrics:
+                with pa.RecordBatchReader.from_batches(
+                    METRICS_ARROW_SCHEMA, self._metric_batches(scan_id, metrics)
+                ) as reader:
+                    self._insert_arrow("metrics", reader)
             for patch in report.patches:
                 if (
                     not amounts.get(patch.finding_id)
                     or patch.monthly_savings_usd != amounts[patch.finding_id]
-                    or not TerraformPatchEngine.is_gp3_preview(patch)
+                    or not TerraformPatchEngine.is_gp3_preview(patch, inventory[patch.finding_id])
                 ):
                     continue
                 self._conn.execute(
@@ -444,15 +484,40 @@ class FinOpsLakehouse:
                     ],
                 )
             self._conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             self._conn.execute("ROLLBACK")
             raise
 
         return {
-            "findings": n_findings,
-            "verdicts": n_verdicts,
-            "metrics": n_metrics,
+            "findings": len(findings),
+            "verdicts": len(verdicts),
+            "metrics": sum(len(s.values) for s in metrics.values()),
         }
+
+    @staticmethod
+    def _owns_partition(path: Path, scan_id: str) -> bool:
+        """A partition may since have been exported by another scan."""
+        if not path.exists():
+            return False
+        with path.open("rb") as stream:
+            metadata = pq.ParquetFile(
+                stream,
+                thrift_string_size_limit=2**20,
+                thrift_container_size_limit=100_000,
+                arrow_extensions_enabled=False,
+            ).metadata
+        if (
+            not metadata.num_rows
+            or not metadata.num_columns
+            or metadata.schema.names[0] != "scan_id"
+        ):
+            return False
+        for index in range(metadata.num_row_groups):
+            group = metadata.row_group(index)
+            stats = group.column(0).statistics
+            if not stats or stats.null_count != 0 or stats.min != scan_id or stats.max != scan_id:
+                return False
+        return True
 
     def export_parquet_lake(self, scan_id: str) -> dict[str, Path]:
         """Export findings and metrics to ZSTD-compressed Hive-partitioned Parquet files."""
@@ -462,39 +527,53 @@ class FinOpsLakehouse:
         # Keep SQL independent of filenames and bind all partition values. Preflight
         # both sets of outputs before replacing any previous partition.
         outputs: list[tuple[Path, str, list[str]]] = []
-        for day, region in self._conn.execute(
-            "SELECT DISTINCT scan_date, region FROM findings WHERE scan_id = ?", [scan_id]
-        ).fetchall():
-            dest = (
-                roots["findings"] / f"scan_date={_partition(day)}" / f"region={_partition(region)}"
-            )
-            outputs.append(
-                (
-                    regular_file(writable(dest / "data_0.parquet")),
+        previous = set(
+            self._conn.execute(
+                "SELECT day_key, partition_key FROM replaced_partitions WHERE scan_id = ?",
+                [scan_id],
+            ).fetchall()
+        )
+        current = set(
+            self._conn.execute(
+                "SELECT DISTINCT scan_date, region FROM findings WHERE scan_id = ? "
+                "UNION SELECT DISTINCT '', metric_name FROM metrics WHERE scan_id = ?",
+                [scan_id, scan_id],
+            ).fetchall()
+        )
+        for day, key in sorted(current | previous):
+            if day:
+                dest = (
+                    roots["findings"] / f"scan_date={_partition(day)}" / f"region={_partition(key)}"
+                )
+                query = (
                     "SELECT * EXCLUDE (scan_date, region) FROM reviewed_findings "
-                    "WHERE scan_id = ? AND scan_date = ? AND region = ?",
-                    [scan_id, day, region],
+                    "WHERE scan_id = ? AND scan_date = ? AND region = ?"
                 )
-            )
-        for (name,) in self._conn.execute(
-            "SELECT DISTINCT metric_name FROM metrics WHERE scan_id = ?", [scan_id]
-        ).fetchall():
-            dest = roots["metrics"] / f"metric_name={_partition(name)}"
-            outputs.append(
-                (
-                    regular_file(writable(dest / "data_0.parquet")),
+                params = [scan_id, day, key]
+            else:
+                dest = roots["metrics"] / f"metric_name={_partition(key)}"
+                query = (
                     "SELECT * EXCLUDE (metric_name) FROM metrics "
-                    "WHERE scan_id = ? AND metric_name = ?",
-                    [scan_id, name],
+                    "WHERE scan_id = ? AND metric_name = ?"
                 )
-            )
+                params = [scan_id, key]
+            path = regular_file(writable(dest / "data_0.parquet"))
+            # A dropped key gets an empty, schema-compatible file only when
+            # every row group still belongs to this scan.
+            if (day, key) in current or self._owns_partition(path, scan_id):
+                outputs.append((path, query, params))
         for root in roots.values():
             make_directory(root)
         for path, query, params in outputs:
-            with self._conn.sql(query, params=params).arrow() as batches, atomic_file(path) as file:
+            with (
+                self._conn.sql(query, params=params).arrow(65536) as batches,
+                atomic_file(path) as file,
+            ):
                 with pq.ParquetWriter(file, batches.schema, compression="zstd") as writer:
                     for batch in batches:
                         writer.write_batch(batch)
+        if previous:
+            self._conn.execute("DELETE FROM replaced_partitions WHERE scan_id = ?", [scan_id])
         return roots
 
     def _resolve_target_scan_id(self, scan_id: str | None) -> str | None:
@@ -564,7 +643,7 @@ class FinOpsLakehouse:
                 f.evidence_status, f.rationale, f.state, f.metadata_json
             FROM reviewed_findings f
             WHERE f.scan_id = ?
-            ORDER BY f.estimated_monthly_savings_usd DESC, f.monthly_cost_usd DESC
+            ORDER BY f.estimated_monthly_savings_usd DESC, f.monthly_cost_usd DESC, f.resource_id
             LIMIT ?
             """,
             [target_id, limit],
@@ -602,6 +681,20 @@ class FinOpsLakehouse:
                 [_validate_scan_id(scan_id), "demo" if self.settings.demo_mode else "live"],
             ).fetchone()
             is not None
+        )
+
+    def matches_preview(self, report: ScanReport) -> bool:
+        """A cached proposal must still match the persisted scan and reviewed patches."""
+        timing = self._conn.execute(
+            "SELECT started_at, completed_at FROM scans WHERE scan_id = ? AND account_mode = ?",
+            [_validate_scan_id(report.scan_id), report.account_mode],
+        ).fetchone()
+        if timing != (report.started_at, report.completed_at):
+            return False
+        saved = self.get_patches_for_scan(report.scan_id)
+        expected = {p.finding_id: p.model_dump(mode="json") for p in report.patches}
+        return len(saved) == len(expected) == len(report.patches) and all(
+            row == expected.get(row["finding_id"]) for row in saved
         )
 
     def get_scan_trend(

@@ -249,6 +249,7 @@ class CloudWatchMetricsFetcher:
                     batch_issue = "Empty, malformed or incomplete CloudWatch page."
                     break
                 page_ids: set[str] = set()
+                progress = False
                 for result in results:
                     qid = result.get("Id")
                     if qid not in id_to_finding or qid in page_ids:
@@ -273,6 +274,7 @@ class CloudWatchMetricsFetcher:
                             not isinstance(ts, datetime)
                             or ts.utcoffset() is None
                             or type(value) not in (int, float)
+                            or abs(value) > 2**53
                             or not math.isfinite(value)
                         ):
                             issues[qid] = "Invalid CloudWatch timestamp or measurement."
@@ -280,11 +282,26 @@ class CloudWatchMetricsFetcher:
                         ts = _to_utc(ts)
                         if samples and ts <= next(reversed(samples)):
                             issues[qid] = "Duplicate or out-of-order CloudWatch observations."
-                        samples.setdefault(ts, float(value))
+                        if (
+                            not start_time <= ts < end_time
+                            or ts.minute
+                            or ts.second
+                            or ts.microsecond
+                        ):
+                            issues[qid] = "Unexpected CloudWatch observation time."
+                            continue
+                        if ts not in samples:
+                            samples[ts] = float(value)
+                            progress = True
                 next_token = response.get("NextToken")
                 if next_token is None:
                     break
-                if not isinstance(next_token, str) or not next_token or next_token in tokens:
+                if (
+                    not progress
+                    or not isinstance(next_token, str)
+                    or not next_token.strip()
+                    or next_token in tokens
+                ):
                     batch_issue = "Invalid CloudWatch pagination token."
                     break
                 tokens.add(next_token)

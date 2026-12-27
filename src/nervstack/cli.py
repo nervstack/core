@@ -17,14 +17,16 @@ from pydantic_settings import SettingsError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
+from nervstack import __version__
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
 from nervstack.config import Settings, get_settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.paths import PathError, directory, make_directory, regular_file, separate, writable
-from nervstack.policy import NervStackPolicy, actionable_savings, enforce_policy_guardrails
+from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.scanners.base import (
     AsyncScanRunner,
     PricingCatalog,
@@ -46,6 +48,21 @@ app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 console = Console()
+
+
+def _version(value: bool) -> None:
+    if value:
+        typer.echo(f"nervstack {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_options(
+    version: Annotated[
+        bool, typer.Option("--version", callback=_version, is_eager=True, help="Show version.")
+    ] = False,
+) -> None:
+    """Global CLI options."""
 
 
 def _build_settings(
@@ -79,8 +96,7 @@ def _terraform_dir(tf_dir: Path | None, demo: bool) -> Path | None:
         return directory(tf_dir, required=True)
     if demo:
         return directory(SAMPLE_INFRA, required=True)
-    default = directory(Path("demo/sample_infra"))
-    return default if default.exists() else None
+    return None
 
 
 class ExportError(ValueError):
@@ -92,7 +108,8 @@ _BUNDLE_FILES = ("patches.json", "remediation.patch", "PR_SUMMARY.md")
 
 def _export_directory(path: Path, members: Iterable[str] = _BUNDLE_FILES) -> Path:
     try:
-        root = directory(writable(path), output=True)
+        members = tuple(members)
+        root = directory(writable(path), output=True, private="patches.json" in members)
         for name in members:
             if not name or name in {".", ".."} or Path(name).name != name:
                 raise ExportError("Invalid export filename.")
@@ -125,14 +142,17 @@ def _write_pr_bundle(
     patched_files: dict[str, str],
 ) -> None:
     """Export proposals and estimated savings for human review."""
-    by_id = {v.resource_id: v for v in report.verdicts}
-    amounts = {
-        f.resource_id: actionable_savings(f, by_id.get(f.resource_id)) for f in report.findings
-    }
+    inventory = {f.resource_id: f for f in report.findings}
+    checked, verdicts, _ = enforce_policy_guardrails(
+        report.findings, report.verdicts, NervStackPolicy.load()
+    )
+    if verdicts != report.verdicts or len({p.finding_id for p in patches}) != len(patches):
+        raise ExportError("Policy or proposals changed. Run a new scan.")
+    amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in checked}
     if patches != report.patches or any(
         not amounts.get(p.finding_id)
         or p.monthly_savings_usd != amounts[p.finding_id]
-        or not TerraformPatchEngine.is_gp3_preview(p)
+        or not TerraformPatchEngine.is_gp3_preview(p, inventory[p.finding_id])
         for p in patches
     ):
         raise ExportError("Cannot export unverified proposals.")
@@ -218,12 +238,12 @@ async def _execute_scan(
     started_at = utc_now()
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(16)}"
 
-    if not settings.aws_regions:
-        raise PathError("Choose at least one AWS region.")
+    if not settings.aws_regions or len(set(settings.aws_regions)) != len(settings.aws_regions):
+        raise PathError("Choose at least one AWS region without duplicates.")
     if settings.demo_mode:
         from nervstack.demo.seed_moto import synthetic_aws
 
-        scope = synthetic_aws()
+        scope = synthetic_aws(end_time=started_at)
     else:
         scope = exclusive_aws_access()
 
@@ -303,9 +323,12 @@ def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | No
         tf_dir = _terraform_dir(tf_dir, settings.demo_mode)
         _validate_locations(settings, tf_dir, output_dir)
         report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
-        rendered = (
-            TerraformPatchEngine(tf_dir).preview_patched_files(report.patches) if tf_dir else {}
-        )
+        rendered = {}
+        if report.patches and tf_dir:
+            engine = TerraformPatchEngine(tf_dir)
+            if engine.generate_patches(report.findings, report.verdicts) != report.patches:
+                raise TerraformPreviewError("Proposals changed. Run a new scan.")
+            rendered = engine.preview_patched_files(report.patches)
         if output_dir is not None:
             _write_pr_bundle(output_dir, report, report.patches, rendered)
     except (
@@ -374,7 +397,7 @@ def scan(
         action = verdict.recommended_action.value if verdict else "no_action"
         label = finding.name or finding.resource_id
         table.add_row(
-            label,
+            Text(label),
             finding.resource_type.value,
             finding.region,
             pattern,
@@ -468,7 +491,7 @@ def report(
     off_table.add_column("Savings/mo", justify="right", style="green")
     for row in offenders:
         off_table.add_row(
-            str(row["name"] or row["resource_id"]),
+            Text(str(row["name"] or row["resource_id"])),
             row["region"],
             "low activity" if row["workload_pattern"] == "zombie" else row["workload_pattern"],
             row["recommended_action"],
@@ -608,7 +631,7 @@ def doctor(
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from None
         except (BotoCoreError, ClientError, OSError) as exc:
-            checks.append({"check": "aws_identity", "status": "warn", "detail": str(exc)})
+            checks.append({"check": "aws_identity", "status": "warn", "detail": type(exc).__name__})
     if as_json:
         typer.echo(json.dumps({"checks": checks}, indent=2))
         return

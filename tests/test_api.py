@@ -307,7 +307,7 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         assert source.read_bytes() == original
 
         bundle.rename("previous")
-        bundle.mkdir()
+        bundle.mkdir(mode=0o700)
         (bundle / "PR_SUMMARY.md").symlink_to(source.absolute())
         assert client.post(PREVIEW, json=body).status_code == 422
         assert client.post(SCANS, json={"export": True}).status_code == 422
@@ -475,6 +475,19 @@ def test_cache_cannot_override_policy_or_protection(cached_volume):
     assert not Path("bundle").exists()
 
 
+def test_reused_scan_id_cannot_export_old_cached_proposal(cached_volume):
+    client, report = cached_volume
+    with FinOpsLakehouse(client.app.state.local.settings(True)) as lake:
+        assert lake.matches_preview(report)
+        lake.ingest_report(
+            report.model_copy(update={"findings": [], "verdicts": [], "patches": []})
+        )
+        assert not lake.get_patches_for_scan(report.scan_id)
+        assert lake._conn.execute("SELECT count(*) FROM terraform_patches").fetchone() == (0,)
+    response = client.post(PREVIEW, json={"scan_id": report.scan_id, "export": True})
+    assert response.status_code == 422 and not Path("bundle").exists()
+
+
 @pytest.mark.parametrize("export", [False, True])
 def test_cached_preview_expiry_is_fixed_at_scan_start(cached_volume, monkeypatch, export):
     client, report = cached_volume
@@ -515,3 +528,32 @@ def test_unverifiable_cached_timestamps(cached_volume, invalid):
         report.findings[0].discovered_at = report.started_at - timedelta(days=1)
     response = client.post(PREVIEW, json={"scan_id": report.scan_id, "export": True})
     assert response.status_code == 410 and not Path("bundle").exists()
+
+
+def test_slow_initial_preview_cannot_export_expired_evidence(cached_volume, monkeypatch):
+    client, report = cached_volume
+    monkeypatch.setattr(server, "utc_now", lambda: report.started_at + timedelta(minutes=15))
+    monkeypatch.setattr(server, "_execute_scan", AsyncMock(return_value=(report, {})))
+    response = client.post(SCANS, json={"demo": True, "export": True})
+    assert response.status_code == 410 and not Path("bundle").exists()
+    detail = client.get(f"{SCANS}/{report.scan_id}").json()
+    assert detail["historical"] is True and detail["provider_evidence_refreshed"] is False
+
+
+@pytest.mark.parametrize("change", ["guidance", "zone", "policy"])
+def test_bundle_revalidates_proposal_context(cached_volume, change):
+    from nervstack.cli import ExportError, _write_pr_bundle
+
+    client, report = cached_volume
+    if change == "guidance":
+        report.patches[0].rollback_steps = ["unverified guidance"]
+    elif change == "zone":
+        report.findings[0].metadata.update(
+            availability_zone="us-east-1b", instance_zone="us-east-1b"
+        )
+    else:
+        Path(".nervstack.yaml").write_text("excluded_name_prefixes: [app-]")
+    with pytest.raises(ExportError):
+        _write_pr_bundle(Path("bundle"), report, report.patches, {})
+    assert not Path("bundle").exists()
+    assert client.post(PREVIEW, json={"scan_id": "cached", "export": True}).status_code == 422

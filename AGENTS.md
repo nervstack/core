@@ -54,6 +54,8 @@ Install with `python -m pip install -e '.[dev]'` in a virtual environment. Every
 feature needs regression tests. Run `ruff check .`, `ruff format --check .`,
 `python -m pytest` and `python -m build`. Verify the installed wheel outside the
 checkout with `nervstack --help` and `nervstack scan --demo`. Follow the
-development guide for API and container changes. Review the diff and report failures
-or skipped checks. Only claim verified test, benchmark and integration results.
+development guide for the pinned Linux release checks, clean artifact verification,
+offline API and container tests. Keep stress benchmarks opt-in. Review the diff
+and report failures or skipped checks. Only claim verified test, benchmark and
+integration results.
 Never commit, merge or push without explicit user approval.

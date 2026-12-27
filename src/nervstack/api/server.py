@@ -164,17 +164,14 @@ def _require_recent_scan(report: ScanReport) -> None:
         raise HTTPException(410, "Cached evidence is stale or unverifiable. Run a new scan.")
 
 
-def _preview_report(
-    local: LocalAPI, report: ScanReport, export: bool, *, cached: bool = False
-) -> None:
+def _preview_report(local: LocalAPI, report: ScanReport, export: bool) -> None:
     engine = TerraformPatchEngine(local.workspace)
     # Recheck local policy and HCL against the original observations. No provider refresh.
     if engine.generate_patches(report.findings, report.verdicts) != report.patches:
         raise TerraformPreviewError("Proposals changed. Run a new scan.")
     rendered = engine.preview_patched_files(report.patches)
-    if cached:
-        # Rendering can cross the expiry boundary.
-        _require_recent_scan(report)
+    # A long scan or local revalidation can cross the expiry boundary.
+    _require_recent_scan(report)
     if export:
         _write_pr_bundle(local.export, report, report.patches, rendered)
 
@@ -236,6 +233,8 @@ async def get_scan_detail(
             raise HTTPException(404, "Scan not found.")
         return {
             "scan_id": scan_id,
+            "historical": True,
+            "provider_evidence_refreshed": False,
             "waste_by_service": lake.get_waste_summary_by_service(scan_id),
             "offenders": lake.get_top_offenders(scan_id, limit),
             "patches": lake.get_patches_for_scan(scan_id),
@@ -252,7 +251,9 @@ async def preview_patches(req: PatchPreviewRequest, local: Local) -> dict[str, A
     with FinOpsLakehouse(settings=settings) as lake:
         if not lake.has_scan(req.scan_id):
             raise HTTPException(404, "Scan unavailable for preview.")
-    _preview_report(local, report, req.export, cached=True)
+        if not lake.matches_preview(report):
+            raise HTTPException(422, "Stored scan or proposals changed. Run a new scan.")
+    _preview_report(local, report, req.export)
     return {
         "scan_id": report.scan_id,
         "scan_started_at": report.started_at.isoformat(),

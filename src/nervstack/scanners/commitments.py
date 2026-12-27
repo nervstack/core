@@ -36,7 +36,7 @@ class CommitmentAdvisor:
             }
 
         coverage_pct: float | None = None
-        coh_count = 0
+        coh_count = None
         try:
             ce = create_boto_client("ce", "us-east-1")
             end_d = utc_now().date()
@@ -56,9 +56,9 @@ class CommitmentAdvisor:
         try:
             coh = create_boto_client("cost-optimization-hub", primary_region)
             recs = coh.list_recommendations(maxResults=25)  # type: ignore[attr-defined]
-            coh_count = len(recs.get("items", []))
+            coh_count = len(recs["items"]) if isinstance(recs.get("items"), list) else None
         except (BotoCoreError, ClientError, OSError):
-            coh_count = 0
+            coh_count = None
 
         return {
             "source": "aws_ce_coh",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
@@ -14,8 +14,10 @@ from typing import Any, TypeVar
 import boto3
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 from botocore.model import OperationModel
+
+from nervstack.paths import PathError
 
 T = TypeVar("T")
 
@@ -138,8 +140,11 @@ class AWSExecutionPool:
     """Bounded ThreadPoolExecutor + asyncio.Semaphore for non-blocking boto3 calls."""
 
     def __init__(self, max_workers: int = 16, max_concurrency: int = 24) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        self._cancelled: list[Future[Any]] = []
         self._executor = ThreadPoolExecutor(
-            max_workers=max_workers,
+            max_workers=min(max_workers, max_concurrency),
             thread_name_prefix="nervstack-aws",
         )
         self._semaphore = asyncio.Semaphore(max_concurrency)
@@ -148,8 +153,14 @@ class AWSExecutionPool:
     async def run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Execute a synchronous boto3 callable off the event loop under bounded concurrency."""
         async with self._semaphore:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs))
+            worker = self._executor.submit(fn, *args, **kwargs)
+            try:
+                return await asyncio.wrap_future(worker)
+            except asyncio.CancelledError:
+                # Cancelling an await cannot stop an already running SDK call.
+                # Keep its result until shutdown so a late denial stays fatal.
+                self._cancelled.append(worker)
+                raise
 
     async def gather_tolerant(
         self,
@@ -166,22 +177,30 @@ class AWSExecutionPool:
         merged: list[T] = []
         for (scope, _), outcome in zip(labeled_coros, results, strict=True):
             if isinstance(outcome, BaseException):
-                if not isinstance(outcome, Exception) or isinstance(outcome, AWSReadOnlyViolation):
+                if not isinstance(outcome, Exception) or isinstance(
+                    outcome, (AWSReadOnlyViolation, PathError)
+                ):
                     raise outcome
                 if isinstance(outcome, ClientError):
                     code = str(outcome.response.get("Error", {}).get("Code", "ClientError"))
-                elif isinstance(outcome, BotoCoreError):
-                    code = type(outcome).__name__
                 else:
                     code = type(outcome).__name__
-                self.warnings.append(ScanWarning(scope=scope, code=code, message=str(outcome)))
+                self.warnings.append(
+                    ScanWarning(scope=scope, code=code, message="Regional collection failed.")
+                )
                 continue
             merged.extend(outcome)
         return merged
 
     def shutdown(self) -> None:
         """Release worker threads cleanly."""
-        self._executor.shutdown(wait=False)
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        cancelled, self._cancelled = self._cancelled, []
+        for worker in cancelled:
+            if not worker.cancelled() and isinstance(
+                error := worker.exception(), (AWSReadOnlyViolation, PathError)
+            ):
+                raise error
 
 
 def is_access_denied(exc: Exception) -> bool:

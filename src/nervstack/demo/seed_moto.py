@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import secrets
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -40,6 +41,7 @@ class SeededEnvironment:
     nat_gateway_id: str
     rds_instance_id: str
     total_metric_points_published: int
+    metric_end: datetime | None = None
 
 
 def _block_demo_send(*args: object, **kwargs: object) -> None:
@@ -52,7 +54,9 @@ def _require_provisioning() -> None:
 
 
 @contextmanager
-def synthetic_aws(seed: int = 42) -> Iterator[SeededEnvironment]:
+def synthetic_aws(
+    seed: int = 42, *, end_time: datetime | None = None
+) -> Iterator[SeededEnvironment]:
     """Seed only inside in-process Moto and fail closed if a request escapes it."""
     if settings.TEST_SERVER_MODE or settings.is_test_proxy_mode():
         raise RuntimeError("The demo requires in-process Moto")
@@ -74,7 +78,7 @@ def synthetic_aws(seed: int = 42) -> Iterator[SeededEnvironment]:
             # context must not inherit permission to run the seeder again.
             token = _provisioning.set(True)
             try:
-                manifest = _seed_aws_resources(seed)
+                manifest = _seed_aws_resources(seed, end_time)
             finally:
                 _provisioning.reset(token)
             yield manifest
@@ -169,13 +173,11 @@ def _publish_metric_series(
     return len(metric_data)
 
 
-def _seed_aws_resources(seed: int) -> SeededEnvironment:
+def _seed_aws_resources(seed: int, end_time: datetime | None = None) -> SeededEnvironment:
     """Provision multi-region AWS waste and 14-day CloudWatch metrics inside moto."""
     _require_provisioning()
-    session = boto3.Session(
-        aws_access_key_id="testing",
-        aws_secret_access_key="testing",  # noqa: S106
-    )
+    # Only Moto's disposable credentials are visible inside this context.
+    session = boto3.Session()
     ec2_primary = session.client("ec2", region_name=PRIMARY_REGION)
     ec2_secondary = session.client("ec2", region_name=SECONDARY_REGION)
     rds_primary = session.client("rds", region_name=PRIMARY_REGION)
@@ -306,7 +308,7 @@ def _seed_aws_resources(seed: int) -> SeededEnvironment:
         Engine="postgres",
         AllocatedStorage=200,
         MasterUsername="admin_user",
-        MasterUserPassword="DemoMockPassword123!",  # noqa: S106
+        MasterUserPassword=secrets.token_urlsafe(24),
         Tags=[
             {"Key": "Name", "Value": rds_id},
             {"Key": "Service", "Value": "analytics"},
@@ -316,7 +318,7 @@ def _seed_aws_resources(seed: int) -> SeededEnvironment:
 
     # 7. Publish 14-day (336h) hourly CloudWatch metrics (max window accepted by PutMetricData)
     cw_hours = CLOUDWATCH_MAX_DAYS * 24
-    now = datetime.now(UTC)
+    now = (end_time or datetime.now(UTC)).astimezone(UTC).replace(minute=0, second=0, microsecond=0)
     total_points = 0
 
     total_points += _publish_metric_series(
@@ -374,6 +376,7 @@ def _seed_aws_resources(seed: int) -> SeededEnvironment:
         nat_gateway_id=nat_gateway_id,
         rds_instance_id=rds_id,
         total_metric_points_published=total_points,
+        metric_end=now,
     )
 
 

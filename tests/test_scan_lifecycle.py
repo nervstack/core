@@ -204,3 +204,40 @@ async def test_cloudwatch_joins_other_regions_on_failure(
     finally:
         release.set()
         fetcher.runner.shutdown()
+
+
+@pytest.mark.parametrize("pool_type", [AsyncScanRunner, AWSExecutionPool])
+async def test_cancelled_worker_late_denial_is_fatal(pool_type):
+    runner = pool_type(max_workers=1)
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = Event()
+
+    def worker():
+        loop.call_soon_threadsafe(started.set)
+        release.wait(timeout=5)
+        raise AWSReadOnlyViolation("ec2", "Unlisted")
+
+    task = asyncio.create_task(runner.run(worker))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        with pytest.raises(AWSReadOnlyViolation, match="Unlisted"):
+            runner.shutdown()
+
+
+async def test_regional_failure_redacts_provider_details():
+    async def unavailable():
+        raise RuntimeError("private detail")
+
+    runner = AsyncScanRunner()
+    try:
+        assert await runner.gather_tolerant([("region", unavailable())]) == []
+        assert runner.warnings[0].code == "RuntimeError"
+        assert "private detail" not in repr(runner.warnings)
+    finally:
+        runner.shutdown()

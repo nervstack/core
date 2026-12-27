@@ -61,7 +61,7 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
         )
         findings = [*ec2, *rds, *net]
         metrics = await CloudWatchMetricsFetcher(settings=lake_settings).fetch_for_findings(
-            findings, lookback_days=14
+            findings, lookback_days=14, end_time=seeded_aws.metric_end
         )
         return findings, metrics  # type: ignore[return-value]
 
@@ -268,3 +268,141 @@ def test_legacy_rows_preserved_but_ineligible_in_reports_and_exports(lake_settin
             "FROM read_parquet(?)",
             params=[str(file)],
         ).fetchall() == [(0, "no_action", "unverified")]
+
+
+def test_reingestion_replaces_all_rows_and_rolls_back(lake_settings, gp2_volume):
+    from nervstack.demo.seed_moto import build_hourly_series
+    from nervstack.ml.detector import WorkloadDetector
+
+    cpu = ResourceFinding(
+        resource_id="i-cpu",
+        resource_type="ec2_instance",
+        region="us-east-1",
+        monthly_cost_usd=10,
+        estimated_monthly_savings_usd=0,
+    )
+    series = build_hourly_series("i-cpu", "CPUUtilization", "Percent", 720, "zero")
+    metrics = {"i-cpu": series}
+    rows, verdicts = WorkloadDetector().analyze_findings(
+        [cpu, gp2_volume], metrics, observation_time=series.requested_end
+    )
+    original = ScanReport(scan_id="replace", findings=rows, verdicts=verdicts)
+    replacement = original.model_copy(update={"findings": [cpu], "verdicts": []})
+    with FinOpsLakehouse(lake_settings) as lake:
+        lake.ingest_report(original, metrics)
+        lake.ingest_report(original.model_copy(update={"scan_id": "other"}), metrics)
+        # Duplicate timestamps fail during the last insert, after the old rows were deleted.
+        invalid = series.model_copy(update={"timestamps": [series.timestamps[0]] * 720})
+        with pytest.raises(duckdb.ConstraintException):
+            lake.ingest_report(replacement, {"i-cpu": invalid})
+        assert len(lake.get_top_offenders("replace")) == 2
+        assert len(lake.get_metric_series_for_resource("i-cpu", "replace")["values"]) == 720
+        assert lake.get_top_offenders("replace")[0]["estimated_monthly_savings_usd"] == 1.88
+        with pytest.raises(ValueError, match="account mode"):
+            lake.ingest_report(replacement.model_copy(update={"account_mode": "live"}))
+        lake.ingest_report(replacement)
+        (remaining,) = lake.get_top_offenders("replace")
+        assert remaining["evidence_status"] == "unverified"
+        assert remaining["estimated_monthly_savings_usd"] == 0
+        assert lake.get_metric_series_for_resource("i-cpu", "replace") is None
+        assert len(lake.get_top_offenders("other")) == 2
+        assert len(lake.get_metric_series_for_resource("i-cpu", "other")["values"]) == 720
+
+
+def test_ambiguous_metric_identity_never_merges(lake_settings):
+    from nervstack.demo.seed_moto import build_hourly_series
+
+    cpu = ResourceFinding(
+        resource_id="i-shared",
+        resource_type="ec2_instance",
+        region="us-east-1",
+        monthly_cost_usd=1,
+        estimated_monthly_savings_usd=0,
+    )
+    other = cpu.model_copy(update={"region": "us-west-2"})
+    scan = ScanReport(scan_id="identity", findings=[cpu, other])
+    series = build_hourly_series("i-shared", "CPUUtilization", "Percent", 720, "zero")
+    with FinOpsLakehouse(lake_settings) as lake:
+        with pytest.raises(ValueError, match="Ambiguous"):
+            lake.ingest_report(scan)
+        scan.findings = [other]
+        for key in ("i-shared", "i-unknown"):
+            with pytest.raises(ValueError, match="identity"):
+                lake.ingest_report(scan, {key: series})
+        assert lake.get_scan_trend() == []
+
+
+def test_metric_batches_are_bounded_and_roundtrip(lake_settings):
+    from nervstack.demo.seed_moto import build_hourly_series
+
+    series = build_hourly_series("i-base", "CPUUtilization", "Percent", 720, "zero")
+    metrics = {f"i-{i}": series.model_copy(update={"resource_id": f"i-{i}"}) for i in range(100)}
+    report = ScanReport(
+        scan_id="large",
+        findings=[
+            ResourceFinding(
+                resource_id=k,
+                resource_type="ec2_instance",
+                region="us-east-1",
+                monthly_cost_usd=1,
+                estimated_monthly_savings_usd=0,
+            )
+            for k in metrics
+        ],
+    )
+    with FinOpsLakehouse(lake_settings) as lake:
+        assert [len(b) for b in lake._metric_batches("large", metrics)] == [720] * 100
+        assert lake.ingest_report(report, metrics)["metrics"] == 72000
+        roots = lake.export_parquet_lake("large")
+        import pyarrow.parquet as pq
+
+        parquet = pq.ParquetFile(next(roots["metrics"].rglob("*.parquet")))
+        assert parquet.metadata.num_rows == 72000
+        assert parquet.metadata.num_row_groups >= 2
+        assert len(lake.get_metric_series_for_resource("i-99")["values"]) == 720
+
+
+@pytest.mark.parametrize("other_export", [False, True])
+def test_dropped_parquet_partitions_after_reopen_and_retry(
+    lake_settings, other_export, monkeypatch
+):
+    import pyarrow.parquet as pq
+
+    from nervstack.demo.seed_moto import build_hourly_series
+
+    series = build_hourly_series("i-original", "CPUUtilization", "Percent", 168, "zero")
+    cpu = ResourceFinding(
+        resource_id="i-original",
+        resource_type="ec2_instance",
+        region="us-east-1",
+        monthly_cost_usd=10,
+        estimated_monthly_savings_usd=0,
+    )
+    original = ScanReport(scan_id="replace", findings=[cpu])
+    metrics = {cpu.resource_id: series}
+    with FinOpsLakehouse(lake_settings) as lake:
+        lake.ingest_report(original, metrics)
+        roots = lake.export_parquet_lake("replace")
+        if other_export:
+            lake.ingest_report(original.model_copy(update={"scan_id": "other"}), metrics)
+            lake.export_parquet_lake("other")
+        lake.ingest_report(original.model_copy(update={"findings": []}))
+        paths = [next(root.rglob("*.parquet")) for root in roots.values()]
+        before = [p.read_bytes() for p in paths]
+        if not other_export:
+            with monkeypatch.context() as patch:
+
+                def interrupted(*args, **kwargs):
+                    raise OSError("interrupted")
+
+                patch.setattr(pq, "ParquetWriter", interrupted)
+                with pytest.raises(OSError, match="interrupted"):
+                    lake.export_parquet_lake("replace")
+            assert [p.read_bytes() for p in paths] == before
+    with FinOpsLakehouse(lake_settings) as lake:
+        lake.export_parquet_lake("replace")
+        if other_export:
+            assert [p.read_bytes() for p in paths] == before
+        else:
+            assert all(pq.read_metadata(path).num_rows == 0 for path in paths)
+        assert lake._conn.execute("SELECT count(*) FROM replaced_partitions").fetchone() == (0,)

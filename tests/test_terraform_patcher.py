@@ -41,7 +41,7 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
 
     async def _run() -> list[object]:
-        with synthetic_aws():
+        with synthetic_aws() as seeded:
             cfg = Settings(demo_mode=True)
             ec2, rds, net = await asyncio.gather(
                 EC2EBSScanner(settings=cfg).scan_all_regions(),
@@ -50,9 +50,11 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
             )
             findings = [*ec2, *rds, *net]
             metrics = await CloudWatchMetricsFetcher(settings=cfg).fetch_for_findings(
-                findings, lookback_days=14
+                findings, lookback_days=14, end_time=seeded.metric_end
             )
-            updated, verdicts = WorkloadDetector().analyze_findings(findings, metrics)
+            updated, verdicts = WorkloadDetector().analyze_findings(
+                findings, metrics, observation_time=seeded.metric_end
+            )
             engine = TerraformPatchEngine(SAMPLE_INFRA)
             patches = engine.generate_patches(updated, verdicts)
             rendered = engine.preview_patched_files(patches)

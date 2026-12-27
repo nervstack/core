@@ -62,9 +62,11 @@ def test_detector_end_to_end_moto_separates_zombies_from_sunday_batch() -> None:
             )
             findings = [*ec2, *rds, *net]
             metrics = await CloudWatchMetricsFetcher(settings=cfg).fetch_for_findings(
-                findings, lookback_days=14
+                findings, lookback_days=14, end_time=seeded.metric_end
             )
-            updated, verdicts = WorkloadDetector().analyze_findings(findings, metrics)
+            updated, verdicts = WorkloadDetector().analyze_findings(
+                findings, metrics, observation_time=seeded.metric_end
+            )
             return updated, {
                 "verdicts": {v.resource_id: v for v in verdicts},
                 "seeded": seeded,

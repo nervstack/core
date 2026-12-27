@@ -120,7 +120,7 @@ def test_bundle_preflights_every_member(tmp_path: Path, name: str, link: str) ->
     original = b"# unchanged\r\n"
     source.write_bytes(original)
     bundle = tmp_path / "bundle"
-    bundle.mkdir()
+    bundle.mkdir(mode=0o700)
     alias = bundle / name
     if link == "symlink":
         alias.symlink_to(source)
@@ -156,7 +156,7 @@ def test_bundle_rejects_source_path_and_staging_failure(
         _write_pr_bundle(source, report, [], {})
 
     bundle = tmp_path / "bundle"
-    bundle.mkdir()
+    bundle.mkdir(mode=0o700)
     prior = bundle / "patches.json"
     prior.write_bytes(b"[]")
     write = Path.write_text
@@ -173,3 +173,26 @@ def test_bundle_rejects_source_path_and_staging_failure(
     assert list(bundle.iterdir()) == [prior]
     assert prior.read_bytes() == b"[]"
     assert source.read_bytes() == original
+
+
+def test_live_workspace_must_be_explicit(tmp_path, monkeypatch):
+    from nervstack.cli import _terraform_dir
+
+    monkeypatch.chdir(tmp_path)
+    Path("demo/sample_infra").mkdir(parents=True)
+    assert _terraform_dir(None, False) is None
+    assert _terraform_dir(None, True) == SAMPLE_INFRA
+
+
+def test_duplicate_regions_rejected_before_collection(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from nervstack.demo import seed_moto
+
+    monkeypatch.chdir(tmp_path)
+    seed = Mock()
+    monkeypatch.setattr(seed_moto, "synthetic_aws", seed)
+    result = runner.invoke(app, ["scan", "--demo", "--regions", "us-east-1,us-east-1"])
+    assert result.exit_code == 1 and "duplicates" in result.output
+    seed.assert_not_called()
+    assert not list(tmp_path.iterdir())

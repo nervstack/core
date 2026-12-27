@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -20,6 +20,7 @@ keywords = ["aws", "finops", "terraform", "cloud", "ml", "duckdb"]
 dependencies = [
     "uvicorn>=0.32.0",
     "fastapi>=0.115.0",
+    "starlette>=1.11",  # Direct ASGI imports and httpx2-compatible TestClient.
     "boto3",
     "botocore",
     "moto[cloudwatch,ec2,elbv2,rds,s3]>=5,<6",
@@ -32,24 +33,30 @@ dependencies = [
     "python-hcl2>=7",
     "pyyaml>=6.0",
     "numpy",
-    "pandas",
+    "lark",  # The HCL indexer catches lark.exceptions.UnexpectedInput directly.
     "scikit-learn",
     "statsmodels",
 ]
 
 [project.optional-dependencies]
-# Backwards-compatible extras. Both are now part of the base installation.
+# Keep old extra names installable. There is no GitHub client or AI integration.
 ml = []
 api = []
-ai = [
-    "pygithub",
-]
+ai = []
 dev = [
     "build",
-    "httpx>=0.27.0",
+    "packaging",  # Parse PEP 508 markers and constraints in the release tests.
+    "httpx2>=2",  # Preferred transport for Starlette TestClient.
     "pytest",
     "pytest-asyncio",
     "ruff",
+]
+
+release = [
+    "editables~=0.3",  # Hatchling requests this dynamically for editable builds.
+    "hatchling>=1.27",
+    "pip-audit",
+    "twine",
 ]
 
 [project.urls]
@@ -63,23 +70,54 @@ nervstack = "nervstack.cli:app"
 [tool.hatch.version]
 path = "src/nervstack/__init__.py"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/nervstack"]
-
-[tool.hatch.build.targets.sdist]
-include = [
-    "/src/nervstack/**/*.py",
-    "/src/nervstack/dashboard/index.html",
-    "/src/nervstack/dashboard/dashboard.js",
-    "/src/nervstack/dashboard/dashboard.css",
-    "/src/nervstack/demo/sample_infra/main.tf",
-    "/tests/**/*.py",
-    "/deploy/aws-readonly-audit-policy.json",
-    "/docs/**/*.md",
-    "/AGENTS.md",
-    "/CONTRIBUTING.md",
-    "/SECURITY.md",
+# Explicit file list also bounds direct wheel builds in a non-clean workspace.
+[tool.hatch.build]
+dev-mode-dirs = ["src"]
+only-include = [
+    "src/nervstack/__init__.py",
+    "src/nervstack/api/__init__.py",
+    "src/nervstack/api/access.py",
+    "src/nervstack/api/server.py",
+    "src/nervstack/aws_runtime.py",
+    "src/nervstack/cli.py",
+    "src/nervstack/config.py",
+    "src/nervstack/dashboard/__init__.py",
+    "src/nervstack/dashboard/dashboard.css",
+    "src/nervstack/dashboard/dashboard.js",
+    "src/nervstack/dashboard/index.html",
+    "src/nervstack/demo/__init__.py",
+    "src/nervstack/demo/sample_infra/main.tf",
+    "src/nervstack/demo/seed_moto.py",
+    "src/nervstack/iac/__init__.py",
+    "src/nervstack/iac/terraform_patcher.py",
+    "src/nervstack/ml/__init__.py",
+    "src/nervstack/ml/detector.py",
+    "src/nervstack/paths.py",
+    "src/nervstack/policy.py",
+    "src/nervstack/scanners/__init__.py",
+    "src/nervstack/scanners/base.py",
+    "src/nervstack/scanners/cloudwatch.py",
+    "src/nervstack/scanners/commitments.py",
+    "src/nervstack/scanners/ec2_ebs.py",
+    "src/nervstack/scanners/network_s3.py",
+    "src/nervstack/scanners/rds.py",
+    "src/nervstack/schemas.py",
+    "src/nervstack/storage/__init__.py",
+    "src/nervstack/storage/lakehouse.py",
 ]
+
+[tool.hatch.build.targets.wheel]
+sources = ["src"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"constraints/linux.txt" = "constraints/linux.txt"
+"deploy/aws-readonly-audit-policy.json" = "deploy/aws-readonly-audit-policy.json"
+"docs/architecture.md" = "docs/architecture.md"
+"docs/development.md" = "docs/development.md"
+"docs/limitations.md" = "docs/limitations.md"
+"docs/roadmap.md" = "docs/roadmap.md"
+"CONTRIBUTING.md" = "CONTRIBUTING.md"
+"SECURITY.md" = "SECURITY.md"
 
 [tool.ruff]
 target-version = "py311"

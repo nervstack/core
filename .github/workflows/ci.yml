@@ -1,68 +1,68 @@
 name: NervStack CI
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_SHARED_CREDENTIALS_FILE: /dev/null
+  AWS_CONFIG_FILE: /dev/null
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13", "3.14"]
-    env:
-      AWS_EC2_METADATA_DISABLED: "true"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e ".[dev]"
+      - name: Install the Linux resolution
+        run: |
+          python -m venv --without-pip "$RUNNER_TEMP/dev"
+          python -m pip --python "$RUNNER_TEMP/dev/bin/python" install -c constraints/linux.txt pip
+          echo "$RUNNER_TEMP/dev/bin" >> "$GITHUB_PATH"
+          source "$RUNNER_TEMP/dev/bin/activate"
+          export PIP_BUILD_CONSTRAINT="$PWD/constraints/linux.txt"
+          echo "PIP_BUILD_CONSTRAINT=$PIP_BUILD_CONSTRAINT" >> "$GITHUB_ENV"
+          python -m pip install -c constraints/linux.txt --only-binary=:all: -e '.[dev,release]'
+          python -m pip check
+          python -m pip list
       - run: ruff check .
       - run: ruff format --check .
-      - run: python -m pytest -v
-      - run: nervstack doctor --demo --json
-      - run: nervstack policy-check --json
-      - name: Build from sdist and exercise the base wheel outside the checkout
+      - run: python -m pytest -q
+      - name: Build via sdist and check both archives
         run: |
-          python -m build
-          python -m venv "$RUNNER_TEMP/runtime"
-          source "$RUNNER_TEMP/runtime/bin/activate"
-          python -m pip install dist/nervstack-*.whl
-          python -m pip check
-          cd "$(mktemp -d)"
-          nervstack --help
-          nervstack scan --demo --output-dir bundle
-          python -c 'import json; assert json.load(open("bundle/patches.json")) == []'
-          python -c 'from nervstack.api.server import dashboard, script, stylesheet; assert b"/dashboard.js" in dashboard().body and b"runScan(" in script().body and stylesheet().body'
+          out=$(mktemp -d)
+          echo "DIST=$out" >> "$GITHUB_ENV"
+          python -m build --outdir "$out"
+          python -m twine check --strict "$out"/*
+          python tools/check_release.py "$out" --check-environment
+      - name: Verify base wheel outside checkout
+        run: bash tools/smoke_wheel.sh "$DIST"
+      - name: Audit runtime, development and build versions
+        run: python -m pip_audit --strict --no-deps --disable-pip -r constraints/linux.txt
 
   container:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t nervstack:ci .
-      - name: Check private startup, packaged dashboard and offline demo
-        run: |
-          NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
-          export NERVSTACK_API_TOKEN
-          id=$(docker run --detach --network none --env NERVSTACK_API_TOKEN nervstack:ci)
-          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
-          test "$(docker exec "$id" id -u)" != 0
-          docker exec "$id" python -c '
-          import time
-          from urllib.request import urlopen
-          for _ in range(30):
-              try:
-                  assert b"nervstack" in urlopen("http://127.0.0.1:8000/health", timeout=2).read()
-                  break
-              except OSError:
-                  time.sleep(1)
-          else:
-              raise SystemExit("Health check timed out")
-          assert b"/dashboard.js" in urlopen("http://127.0.0.1:8000/", timeout=2).read()
-          assert b"runScan(" in urlopen("http://127.0.0.1:8000/dashboard.js", timeout=2).read()
-          assert b":root" in urlopen("http://127.0.0.1:8000/dashboard.css", timeout=2).read()'
-          docker exec "$id" nervstack scan --demo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --pull -t nervstack:ci .
+      - run: sh tools/smoke_container.sh nervstack:ci

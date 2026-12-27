@@ -98,7 +98,10 @@ def protection_reason(finding: ResourceFinding) -> str | None:
         )
     ):
         return "RDS replica, standby or deletion protection detected."
-    if any(meta.get(k) for k in ("disaster_recovery", "is_standby", "protected")):
+    if any(
+        meta.get(k)
+        for k in ("disaster_recovery", "is_standby", "protected", "is_replica", "is_backup")
+    ):
         return "Recovery or protection metadata detected."
     for tags in _tag_sets(finding):
         for key, value in tags.items():
@@ -107,11 +110,22 @@ def protection_reason(finding: ResourceFinding) -> str | None:
             if name in {"nervstackignore", "reaperignore"} and flag in {"true", "1", "yes"}:
                 return "Resource excluded by ignore tag."
             if (
-                name in {"disasterrecovery", "dr", "recovery", "standby", "backup", "protected"}
+                name
+                in {
+                    "disasterrecovery",
+                    "dr",
+                    "recovery",
+                    "standby",
+                    "backup",
+                    "protected",
+                    "replica",
+                    "readreplica",
+                }
                 and flag not in {"false", "no", "0"}
             ) or (
                 flag in {"dr", "backup", "recovery", "disaster-recovery", "replica"}
                 or "standby" in flag
+                or "replica" in flag.split("-")
             ):
                 return "Recovery or standby tag detected."
     return None

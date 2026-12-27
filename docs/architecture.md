@@ -161,7 +161,10 @@ bypass the disk metric cache because it lacks verified account identity.
 ## From observations to recommendations
 
 The detector retains peaks, idle runs, autocorrelation and Holt-Winters
-forecasts for valid windows. A complete single signal supports an observation.
+forecasts for valid windows. After identity and coverage checks, up to 64
+identical regional vectors and thresholds can reuse statistical features
+within one analysis. No verdicts or telemetry are shared between scans.
+A complete single signal supports an observation.
 It cannot justify removal, scheduling, rightsizing or an endpoint. The API
 and reports expose `evidence_status` and `rationale`. Only `eligible` findings
 can carry actionable savings. Policy checks include ignore tags, names,
@@ -196,8 +199,14 @@ runs Terraform. A finding can have no matching patch. The optional review
 bundle contains `patches.json`, `remediation.patch` and `PR_SUMMARY.md`.
 
 `storage/lakehouse.py` ingests scan metadata, findings, metrics, verdicts
-and patches into DuckDB via PyArrow and exports findings and metrics to
-Parquet. CLI reports query DuckDB for service totals, ranked findings and
+and patches into DuckDB and exports findings and metrics to Parquet.
+The writer streams Arrow batches per metric series with one DuckDB thread
+to limit peak memory. Re-ingesting a scan ID replaces the entire DuckDB
+snapshot atomically within the same mode. The next Parquet export checks
+partitions dropped by the replacement. It writes an empty partition only
+if all row groups still identify that scan. Exports replace individual files
+outside the database transaction. Retry interrupted exports before use.
+CLI reports query DuckDB for service totals, ranked findings and
 trends. The local API separates history by mode and workspace directory
 identity. Its process lock covers scans, history, previews and exports.
 Synchronous analysis and file I/O can delay requests. A scan can persist

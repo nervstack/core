@@ -13,11 +13,11 @@ See the [preview limitations](limitations.md) before reviewing changes.
 | CR-004 | Remove unsafe modification paths | Complete |
 | CR-005 | Local API and filesystem security | Complete |
 | CR-006 | Data sufficiency and snapshot protection | Complete |
-| CR-007 | Release CI and distribution | Planned |
+| CR-007 | Release CI and distribution | Implemented, validation pending |
 
 CR-003 covers [application enforcement and scan lifecycles](architecture.md#read-only-aws-execution)
 tested offline. Live IAM behavior remains unverified. Keep the API private
-and use synthetic fixtures. Container verification remains open for CR-007.
+and use synthetic fixtures. Private CI, container and maintainer-operated AWS checks precede any Alpha release.
 
 ## CR-008–015 · AWS intelligence
 

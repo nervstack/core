@@ -8,8 +8,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Coroutine, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from threading import Lock
 from typing import Any, ParamSpec, TypeVar
@@ -19,7 +18,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from nervstack import aws_runtime
-from nervstack.aws_runtime import AWSReadOnlyViolation, ScanWarning
+from nervstack.aws_runtime import AWSReadOnlyViolation
 from nervstack.config import Settings, get_settings
 from nervstack.paths import PathError, atomic_file, directory, read_text, regular_file, writable
 from nervstack.schemas import ResourceFinding, ResourceType
@@ -117,6 +116,11 @@ def paginate_sync(
         if require_complete:
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise ValueError("Missing or malformed inventory list.")
+            for key in ("NextMarker", "NextToken", "ContinuationToken"):
+                if key in page and (not isinstance(page[key], str) or not page[key].strip()):
+                    raise ValueError("Malformed inventory pagination token.")
+            if "IsTruncated" in page and type(page["IsTruncated"]) is not bool:
+                raise ValueError("Malformed inventory truncation flag.")
             incomplete = any(
                 page.get(k) for k in ("NextMarker", "NextToken", "ContinuationToken", "IsTruncated")
             )
@@ -240,7 +244,7 @@ class PricingCatalog:
             )
             return _extract_ondemand_usd(response.get("PriceList", []))
         except (BotoCoreError, ClientError, OSError, ValueError) as exc:
-            logger.debug("Live pricing lookup skipped for %s/%s: %s", region, tier, exc)
+            logger.debug("Live pricing lookup skipped (%s)", type(exc).__name__)
             return None
 
     def get_hourly_rate(
@@ -337,68 +341,14 @@ async def gather_scoped(*coros: Coroutine[Any, Any, T]) -> list[T]:
         raise
 
 
-class AsyncScanRunner:
-    """Bounded ThreadPoolExecutor + semaphore runner with partial-failure isolation."""
+class AsyncScanRunner(aws_runtime.AWSExecutionPool):
+    """Scanner-compatible arguments and method name for the shared execution pool."""
 
     def __init__(self, max_concurrency: int = 16, max_workers: int = 16) -> None:
-        if max_concurrency < 1:
-            msg = f"max_concurrency must be >= 1, got {max_concurrency}"
-            raise ValueError(msg)
-        self._max_concurrency = max_concurrency
-        self._semaphore: asyncio.Semaphore | None = None
-        self._executor = ThreadPoolExecutor(
-            max_workers=max(1, max_workers),
-            thread_name_prefix="nervstack-aws",
-        )
-        self.warnings: list[ScanWarning] = []
+        super().__init__(max_workers=max(1, max_workers), max_concurrency=max_concurrency)
 
-    def _get_semaphore(self) -> asyncio.Semaphore:
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(self._max_concurrency)
-        return self._semaphore
-
-    async def run_blocking(
-        self,
-        fn: Callable[P, T],
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> T:
-        """Execute a synchronous boto3 function in a dedicated worker thread."""
-        async with self._get_semaphore():
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, lambda: fn(*args, **kwargs))
-
-    async def gather_tolerant(
-        self,
-        labeled_coros: Sequence[tuple[str, Coroutine[Any, Any, list[T]]]],
-    ) -> list[T]:
-        """Run regional coroutines concurrently and record errors as non-fatal warnings."""
-        if not labeled_coros:
-            return []
-        outcomes = await asyncio.gather(
-            *(coro for _, coro in labeled_coros),
-            return_exceptions=True,
-        )
-        merged: list[T] = []
-        for (scope, _), outcome in zip(labeled_coros, outcomes, strict=True):
-            if isinstance(outcome, BaseException):
-                if not isinstance(outcome, Exception) or isinstance(
-                    outcome, (AWSReadOnlyViolation, PathError)
-                ):
-                    raise outcome
-                code = (
-                    str(outcome.response.get("Error", {}).get("Code", "ClientError"))
-                    if isinstance(outcome, ClientError)
-                    else type(outcome).__name__
-                )
-                self.warnings.append(ScanWarning(scope=scope, code=code, message=str(outcome)))
-                continue
-            merged.extend(outcome)
-        return merged
-
-    def shutdown(self) -> None:
-        """Drain running calls before the demo restores the process AWS environment."""
-        self._executor.shutdown(wait=True, cancel_futures=True)
+    async def run_blocking(self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        return await self.run(fn, *args, **kwargs)
 
 
 class BaseScanner(ABC):

@@ -67,7 +67,11 @@ ratios. Region, usage, discounts, commitments and overlapping recommendations
 can change the outcome. Scan trends alone cannot establish realized savings.
 Billing reconciliation and outcome verification remain future work.
 
-Dependency ranges allow different resolutions across installs. No lockfile
-pins the full environment. Docker runtime verification is deferred to CR-007.
+Unconstrained installs can resolve differently. Linux release constraints pin
+versions by interpreter, without artifact hashes or a pinned container base
+digest. Other platforms and Docker runtime behavior require separate checks.
+The database keys resources by scan and ID. Duplicate IDs fail closed.
+Scan regions separately when names collide. Telemetry and database indexes
+still consume memory proportional to the window and number of resources.
 A local Python build covers only the tested environment. See the
 [development checks](development.md) for reproduction steps.

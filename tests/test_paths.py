@@ -361,3 +361,13 @@ def test_scan_id_uniqueness_with_a_frozen_clock(
     assert first.scan_id != second.scan_id
     with FinOpsLakehouse(settings) as lake:
         assert lake.has_scan(first.scan_id) and lake.has_scan(second.scan_id)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_bundle_rejects_shared_directory(tmp_path):
+    public = tmp_path / "shared"
+    public.mkdir()
+    public.chmod(0o755)
+    with pytest.raises(cli.ExportError, match="private"):
+        cli._write_pr_bundle(public, report(), [], {})
+    assert not list(public.iterdir())
