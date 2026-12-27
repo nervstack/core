@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,6 +13,7 @@ from cloudreaper.scanners.base import (
     BaseScanner,
     create_boto_client,
     extract_tags,
+    gather_scoped,
     paginate_sync,
 )
 from cloudreaper.schemas import ResourceFinding, ResourceType
@@ -41,7 +41,7 @@ class NetworkS3Scanner(BaseScanner):
         ec2_client = create_boto_client("ec2", region)
         elbv2_client = create_boto_client("elbv2", region)
 
-        nat_findings, elb_findings = await asyncio.gather(
+        nat_findings, elb_findings = await gather_scoped(
             self.runner.run_blocking(self._fetch_nat_gateways, ec2_client, region),
             self.runner.run_blocking(self._fetch_load_balancers, elbv2_client, region),
         )
@@ -53,7 +53,7 @@ class NetworkS3Scanner(BaseScanner):
         regional_tasks = [self.scan_region(region) for region in target_regions]
         s3_task = self.runner.run_blocking(self._fetch_s3_multipart_waste, set(target_regions))
 
-        results = await asyncio.gather(*regional_tasks, s3_task)
+        results = await gather_scoped(*regional_tasks, s3_task)
         return [finding for batch in results for finding in batch]
 
     def _fetch_nat_gateways(self, client: BaseClient, region: str) -> list[ResourceFinding]:

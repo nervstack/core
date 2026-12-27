@@ -72,6 +72,7 @@ include = [
     "/src/cloudreaper/dashboard/index.html",
     "/src/cloudreaper/demo/sample_infra/main.tf",
     "/tests/**/*.py",
+    "/deploy/aws-readonly-audit-policy.json",
     "/docs/**/*.md",
     "/AGENTS.md",
     "/CONTRIBUTING.md",

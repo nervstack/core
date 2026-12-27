@@ -16,6 +16,25 @@ read-only IAM policy. No AWS setup is needed for development. The tracked
 A working-directory policy overrides the defaults. Use a fresh working directory
 to avoid local configuration or combining demo and other results.
 
+## Adding an AWS read
+
+1. Use `scanners.base.create_boto_client` for scanners. Other application
+   callers use `aws_runtime.create_boto_client`. Keep synchronous scanner
+   requests in the bounded worker pool. Do not construct SDK clients directly.
+2. Identify the exact SDK service and modeled operation, including requests
+   made by paginators and waiters. Review data exposure, cost and the minimum
+   resource scope. Add only required reads to `READ_ONLY_OPERATIONS` and the
+   [operation inventory](architecture.md#read-only-aws-execution).
+3. Check the AWS Service Authorization Reference. Update the
+   [IAM example](../deploy/aws-readonly-audit-policy.json) and test any
+   differing action names. Keep local policy violations fatal. An unauthorized
+   read must never turn into a successful scan with missing data.
+4. Add offline success and rejection tests. Use botocore Stubber or
+   `synthetic_aws()` and verify denied calls never reach transport. Run
+   `python -m pytest -q tests/test_aws_runtime.py tests/test_scanners.py`
+   before the full checks below. The tests inspect SDK construction and
+   compare the policy with installed SDK models. Live IAM remains untested.
+
 ## Reproduce the checks
 
 Run from the project root in a POSIX shell. Use an empty virtual environment.
@@ -77,6 +96,10 @@ customer files and private volumes out of the container. Do not publish ports,
 use host networking or bind to a public interface. API access controls remain
 future work.
 
+Overlapping AWS collection in one process returns HTTP 409. A read-only
+policy violation returns HTTP 403 and stops the scan. Neither error should
+be treated as a successful report.
+
 For a local smoke test start `uvicorn cloudreaper.api.server:app --host 127.0.0.1 --port 8000`
 in the activated environment. From another terminal request `curl -fsS http://127.0.0.1:8000/health`
 and `curl -fsS http://127.0.0.1:8000/`. Expect a JSON status of `ok` and dashboard HTML.
@@ -113,3 +136,13 @@ Starlette emitted a TestClient deprecation warning for httpx in both suites.
 Docker validation is pending because the CLI is unavailable. The remaining Python
 versions and container job in `.github/workflows/ci.yml` have not run locally. Live scans, production
 safety, realized savings and Terraform deployment are outside this milestone.
+
+### CR-003 · Read-only AWS enforcement
+
+The runtime checks application operations before transmission. Synthetic
+provisioning stays inside Moto. Offline tests cover worker propagation,
+paginators, waiters, retry behavior, local API and CLI failures, demo isolation
+and the example IAM policy. Python 3.14.4 passed 28 tests before this change
+and 70 afterward, including nine task and worker lifecycle cases. The existing
+Starlette TestClient warning remains. Live AWS access and policy attachment
+were outside the verification scope.

@@ -19,9 +19,17 @@ disclosure privately with the maintainer.
 
 ## Deployment boundary
 
-The design aims for local execution, read-only AWS inspection and human
-control of changes. Enforcement is incomplete. Use synthetic data in an
-isolated, unprivileged environment without credentials or sensitive mounts.
+The [AWS runtime](docs/architecture.md#read-only-aws-execution) denies
+unlisted application SDK operations before transmission. Use a dedicated
+least-privilege identity and review all effective grants independently.
+CloudReaper never installs the example IAM policy. The guard assumes trusted
+application code, SDK models, dependencies, credential configuration and
+host. It cannot constrain arbitrary Python code or protect a compromised
+process. It provides no authorization for local file writes or Terraform
+deployment.
+
+Use synthetic data in an isolated, unprivileged environment without
+credentials or sensitive mounts.
 The API has no authentication and accepts filesystem paths for reads and
 writes. Bind only to loopback on a trusted single-user system, never forward
 the port and stop the server after use. See [known limitations](docs/limitations.md).

@@ -13,12 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
-import boto3
 from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from cloudreaper.aws_runtime import ScanWarning
+from cloudreaper import aws_runtime
+from cloudreaper.aws_runtime import AWSReadOnlyViolation, ScanWarning
 from cloudreaper.config import Settings, get_settings
 from cloudreaper.schemas import ResourceFinding, ResourceType
 
@@ -83,7 +83,7 @@ _EBS_GB_MONTHLY_USD: dict[str, float] = {
 
 
 def create_boto_client(service_name: str, region: str) -> BaseClient:
-    """Create a boto3 client configured with adaptive rate-limit retries and timeouts."""
+    """Preserve scanner timeouts and retry settings on the guarded client."""
     boto_config = Config(
         region_name=region,
         connect_timeout=DEFAULT_CONNECT_TIMEOUT_SECONDS,
@@ -93,7 +93,7 @@ def create_boto_client(service_name: str, region: str) -> BaseClient:
             "mode": "adaptive",
         },
     )
-    return boto3.client(service_name, region_name=region, config=boto_config)
+    return aws_runtime.create_boto_client(service_name, region_name=region, config=boto_config)
 
 
 def paginate_sync(
@@ -292,6 +292,26 @@ def extract_tags(raw_tags: list[dict[str, str]] | None) -> dict[str, str]:
     return {item["Key"]: item.get("Value", "") for item in raw_tags if "Key" in item}
 
 
+async def gather_scoped(*coros: Coroutine[Any, Any, T]) -> list[T]:
+    """Run scan siblings concurrently and join them before propagating failure."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException as error:
+        # Cancelling the parent gather already cancels its children. A second
+        # cancel could interrupt a sibling's asynchronous cleanup.
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        # A concurrent regional failure must not turn a policy denial into a warning.
+        if isinstance(error, Exception) and not isinstance(error, AWSReadOnlyViolation):
+            for outcome in outcomes:
+                if isinstance(outcome, AWSReadOnlyViolation):
+                    raise outcome from None
+        raise
+
+
 class AsyncScanRunner:
     """Bounded ThreadPoolExecutor + semaphore runner with partial-failure isolation."""
 
@@ -337,7 +357,7 @@ class AsyncScanRunner:
         merged: list[T] = []
         for (scope, _), outcome in zip(labeled_coros, outcomes, strict=True):
             if isinstance(outcome, BaseException):
-                if isinstance(outcome, (KeyboardInterrupt, SystemExit)):
+                if not isinstance(outcome, Exception) or isinstance(outcome, AWSReadOnlyViolation):
                     raise outcome
                 code = (
                     str(outcome.response.get("Error", {}).get("Code", "ClientError"))
@@ -350,8 +370,8 @@ class AsyncScanRunner:
         return merged
 
     def shutdown(self) -> None:
-        """Release worker pool threads."""
-        self._executor.shutdown(wait=False)
+        """Drain running calls before the demo restores the process AWS environment."""
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 class BaseScanner(ABC):

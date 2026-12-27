@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -12,6 +11,7 @@ from cloudreaper.scanners.base import (
     BaseScanner,
     create_boto_client,
     extract_tags,
+    gather_scoped,
     paginate_sync,
 )
 from cloudreaper.schemas import ResourceFinding, ResourceType
@@ -40,7 +40,7 @@ class EC2EBSScanner(BaseScanner):
         )
         unattached_vol_ids = {vol.resource_id for vol in unattached_volumes}
 
-        instances, gp2_volumes, snapshots, eips = await asyncio.gather(
+        instances, gp2_volumes, snapshots, eips = await gather_scoped(
             self.runner.run_blocking(self._fetch_running_instances, client, region),
             self.runner.run_blocking(self._fetch_gp2_volumes, client, region),
             self.runner.run_blocking(

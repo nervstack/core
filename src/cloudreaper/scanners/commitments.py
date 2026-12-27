@@ -55,7 +55,7 @@ class CommitmentAdvisor:
                 TimePeriod={"Start": start_d.isoformat(), "End": end_d.isoformat()},
                 Granularity="MONTHLY",
             )
-            rows = resp.get("CoveragesByTime", [])
+            rows = resp.get("SavingsPlansCoverages", [])
             if rows:
                 cov = rows[-1].get("Coverage", {}).get("CoveragePercentage")
                 if cov is not None:

@@ -6,6 +6,7 @@ import hashlib
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
@@ -15,6 +16,7 @@ import boto3
 from botocore.httpsession import URLLib3Session
 from moto import mock_aws, settings
 
+from cloudreaper.aws_runtime import exclusive_aws_access
 from cloudreaper.schemas import MetricSeries
 
 T = TypeVar("T")
@@ -23,6 +25,7 @@ PRIMARY_REGION = "us-east-1"
 SECONDARY_REGION = "us-west-2"
 CLOUDWATCH_MAX_DAYS = 14
 CLOUDWATCH_BATCH_SIZE = 100
+_provisioning = ContextVar("moto_provisioning", default=False)
 
 
 @dataclass(frozen=True)
@@ -39,12 +42,21 @@ class SeededEnvironment:
     total_metric_points_published: int
 
 
+def _block_demo_send(*args: object, **kwargs: object) -> None:
+    raise RuntimeError("Demo is offline")
+
+
+def _require_provisioning() -> None:
+    if not _provisioning.get() or URLLib3Session.send is not _block_demo_send:
+        raise RuntimeError("Fixture provisioning requires the offline Moto sandbox")
+
+
 @contextmanager
 def synthetic_aws(seed: int = 42) -> Iterator[SeededEnvironment]:
     """Seed only inside in-process Moto and fail closed if a request escapes it."""
     if settings.TEST_SERVER_MODE or settings.is_test_proxy_mode():
         raise RuntimeError("The demo requires in-process Moto")
-    with patch.dict(os.environ):
+    with exclusive_aws_access(), patch.dict(os.environ):
         for key in list(os.environ):
             if key.startswith("AWS_"):
                 del os.environ[key]
@@ -55,10 +67,17 @@ def synthetic_aws(seed: int = 42) -> Iterator[SeededEnvironment]:
             AWS_DEFAULT_REGION=PRIMARY_REGION,
         )
         with (
-            patch.object(URLLib3Session, "send", side_effect=RuntimeError("Demo is offline")),
+            patch.object(URLLib3Session, "send", _block_demo_send),
             mock_aws(),
         ):
-            yield _seed_aws_resources(seed)
+            # Only this synchronous setup may provision. Workers and the yielded
+            # context must not inherit permission to run the seeder again.
+            token = _provisioning.set(True)
+            try:
+                manifest = _seed_aws_resources(seed)
+            finally:
+                _provisioning.reset(token)
+            yield manifest
 
 
 def _chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -127,6 +146,7 @@ def _publish_metric_series(
     series: MetricSeries,
 ) -> int:
     """Push a MetricSeries into CloudWatch in AWS-compliant batches of 100 points."""
+    _require_provisioning()
     metric_data = [
         {
             "MetricName": series.metric_name,
@@ -146,11 +166,16 @@ def _publish_metric_series(
 
 def _seed_aws_resources(seed: int) -> SeededEnvironment:
     """Provision multi-region AWS waste and 14-day CloudWatch metrics inside moto."""
-    ec2_primary = boto3.client("ec2", region_name=PRIMARY_REGION)
-    ec2_secondary = boto3.client("ec2", region_name=SECONDARY_REGION)
-    rds_primary = boto3.client("rds", region_name=PRIMARY_REGION)
-    cw_primary = boto3.client("cloudwatch", region_name=PRIMARY_REGION)
-    cw_secondary = boto3.client("cloudwatch", region_name=SECONDARY_REGION)
+    _require_provisioning()
+    session = boto3.Session(
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",  # noqa: S106
+    )
+    ec2_primary = session.client("ec2", region_name=PRIMARY_REGION)
+    ec2_secondary = session.client("ec2", region_name=SECONDARY_REGION)
+    rds_primary = session.client("rds", region_name=PRIMARY_REGION)
+    cw_primary = session.client("cloudwatch", region_name=PRIMARY_REGION)
+    cw_secondary = session.client("cloudwatch", region_name=SECONDARY_REGION)
 
     # 1. Primary region VPC + Subnet + EIP + Idle NAT Gateway
     vpc_id = ec2_primary.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]

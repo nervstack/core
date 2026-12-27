@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated
 
@@ -13,12 +14,13 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from cloudreaper.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
 from cloudreaper.config import Settings, get_settings
 from cloudreaper.demo import SAMPLE_INFRA
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.ml.detector import WorkloadDetector
 from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
-from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client
+from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
 from cloudreaper.scanners.commitments import CommitmentAdvisor
 from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
@@ -121,48 +123,43 @@ async def _execute_scan(
     started_at = utc_now()
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}"
 
-    runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
-    try:
-        if settings.demo_mode:
-            from cloudreaper.demo.seed_moto import synthetic_aws
+    if settings.demo_mode:
+        from cloudreaper.demo.seed_moto import synthetic_aws
 
-            with synthetic_aws():
-                ec2, rds, net = await asyncio.gather(
-                    EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
-                    RDSScanner(runner=runner, settings=settings).scan_all_regions(),
-                    NetworkS3Scanner(runner=runner, settings=settings).scan_all_regions(),
-                )
-                raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
-                metrics = await CloudWatchMetricsFetcher(
-                    runner=runner, settings=settings
-                ).fetch_for_findings(raw_findings, lookback_days=settings.lookback_days)
-        else:
-            ec2, rds, net = await asyncio.gather(
+        scope = synthetic_aws()
+    else:
+        scope = exclusive_aws_access()
+
+    with scope:
+        runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
+        try:
+            ec2, rds, net = await gather_scoped(
                 EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
                 RDSScanner(runner=runner, settings=settings).scan_all_regions(),
                 NetworkS3Scanner(runner=runner, settings=settings).scan_all_regions(),
             )
-            raw_findings = [*ec2, *rds, *net]
-            with FinOpsLakehouse(settings=settings) as cache_lake:
+            raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
+            cache = nullcontext() if settings.demo_mode else FinOpsLakehouse(settings=settings)
+            with cache as cache_lake:
                 metrics = await CloudWatchMetricsFetcher(
                     runner=runner, settings=settings
                 ).fetch_for_findings(
                     raw_findings, lookback_days=settings.lookback_days, lakehouse=cache_lake
                 )
-    finally:
-        runner.shutdown()
+        finally:
+            runner.shutdown()
 
-    classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
-    policy = ReaperPolicy.load(Path(".cloudreaper.yaml"))
-    classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
-        classified_findings, verdicts, policy
-    )
-    sp_info = CommitmentAdvisor().analyze(
-        classified_findings,
-        verdicts,
-        demo_mode=settings.demo_mode,
-        primary_region=settings.aws_regions[0],
-    )
+        classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
+        policy = ReaperPolicy.load(Path(".cloudreaper.yaml"))
+        classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
+            classified_findings, verdicts, policy
+        )
+        sp_info = CommitmentAdvisor().analyze(
+            classified_findings,
+            verdicts,
+            demo_mode=settings.demo_mode,
+            primary_region=settings.aws_regions[0],
+        )
     patches = TerraformPatchEngine(tf_dir).generate_patches(classified_findings, verdicts)
     warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
     for note in policy_notes:
@@ -188,6 +185,15 @@ async def _execute_scan(
         lake.export_parquet_lake(scan_id)
 
     return report, metrics
+
+
+def _run_cli_scan(settings: Settings, tf_dir: Path) -> ScanReport:
+    try:
+        report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
+    except (AWSReadOnlyViolation, AWSScanInProgress) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    return report
 
 
 @app.command()
@@ -227,7 +233,7 @@ def scan(
     tf_dir = _terraform_dir(tf_dir, demo)
     if demo:
         console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
-    report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
+    report = _run_cli_scan(settings, tf_dir)
 
     engine = TerraformPatchEngine(tf_dir)
     patched_files = engine.preview_patched_files(report.patches) if report.patches else {}
@@ -365,7 +371,7 @@ def patch(
         raise typer.BadParameter("Specify --tf-dir with a writable copy of the demo fixture")
     if demo:
         console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
-    report_obj, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
+    report_obj = _run_cli_scan(settings, tf_dir)
     engine = TerraformPatchEngine(tf_dir)
     patched_files = engine.preview_patched_files(report_obj.patches) if report_obj.patches else {}
 
@@ -442,11 +448,17 @@ def doctor(
         checks.append({"check": "terraform_ast", "status": "fail", "detail": str(exc)})
     if settings.demo_mode:
         checks.append(
-            {"check": "aws_identity", "status": "ok", "detail": "Offline synthetic Moto sandbox"}
+            {
+                "check": "aws_identity",
+                "status": "ok",
+                "detail": "Offline synthetic Moto sandbox. Live identity check skipped.",
+            }
         )
     else:
         try:
-            ident = create_boto_client("sts", settings.aws_regions[0]).get_caller_identity()  # type: ignore[attr-defined]
+            with exclusive_aws_access():
+                sts = create_boto_client("sts", settings.aws_regions[0])
+                ident = sts.get_caller_identity()  # type: ignore[attr-defined]
             checks.append(
                 {
                     "check": "aws_identity",
@@ -454,6 +466,9 @@ def doctor(
                     "detail": f"Account {ident.get('Account')}",
                 }
             )
+        except (AWSReadOnlyViolation, AWSScanInProgress) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from None
         except (BotoCoreError, ClientError, OSError) as exc:
             checks.append({"check": "aws_identity", "status": "warn", "detail": str(exc)})
     if as_json:

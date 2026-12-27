@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 from collections import defaultdict
@@ -15,7 +14,7 @@ from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
 from cloudreaper.config import Settings, get_settings
-from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client
+from cloudreaper.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
 from cloudreaper.schemas import MetricSeries, ResourceFinding, ResourceType
 
 logger = logging.getLogger(__name__)
@@ -133,7 +132,7 @@ class CloudWatchMetricsFetcher:
             )
             for region, regional_findings in by_region.items()
         ]
-        regional_maps = await asyncio.gather(*tasks)
+        regional_maps = await gather_scoped(*tasks)
 
         merged: dict[str, MetricSeries] = {}
         for region_map in regional_maps:

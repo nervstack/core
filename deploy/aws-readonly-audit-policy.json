@@ -2,10 +2,9 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "CloudReaperReadOnlyFinOpsAudit",
+      "Sid": "InventoryMetricsAndCostQueries",
       "Effect": "Allow",
       "Action": [
-        "ec2:DescribeRegions",
         "ec2:DescribeInstances",
         "ec2:DescribeVolumes",
         "ec2:DescribeSnapshots",
@@ -14,16 +13,38 @@
         "ec2:DescribeVpcEndpoints",
         "rds:DescribeDBInstances",
         "elasticloadbalancing:DescribeLoadBalancers",
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTargetHealth",
+        "elasticloadbalancing:DescribeTags",
         "s3:ListAllMyBuckets",
-        "s3:GetBucketLocation",
-        "s3:GetLifecycleConfiguration",
-        "s3:ListBucketMultipartUploads",
         "cloudwatch:GetMetricData",
         "ce:GetSavingsPlansCoverage",
         "cost-optimization-hub:ListRecommendations",
         "pricing:GetProducts"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "OwnedBucketMetadata",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketLocation",
+        "s3:GetLifecycleConfiguration",
+        "s3:ListBucketMultipartUploads"
+      ],
+      "Resource": "arn:aws:s3:::*",
+      "Condition": {
+        "StringEquals": { "s3:ResourceAccount": "${aws:PrincipalAccount}" }
+      }
+    },
+    {
+      "Sid": "OwnedMultipartPartMetadata",
+      "Effect": "Allow",
+      "Action": ["s3:ListMultipartUploadParts"],
+      "Resource": "arn:aws:s3:::*/*",
+      "Condition": {
+        "StringEquals": { "s3:ResourceAccount": "${aws:PrincipalAccount}" }
+      }
     }
   ]
 }

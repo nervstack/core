@@ -5,7 +5,9 @@ distribution, documentation, external validation and community adoption.
 These are planning estimates. They do not guarantee delivery dates or safety.
 
 Completion refers to the named scope. CR-001 left Docker runtime verification
-to CR-007. CR-002 covers repository documentation and packaging. See the
+to CR-007. CR-002 covers repository documentation and packaging. CR-003
+covers [application AWS enforcement](architecture.md#read-only-aws-execution)
+verified with offline tests. Live IAM behavior remains unverified. See the
 [limitations](limitations.md) and [security policy](../SECURITY.md) before
 evaluating the preview.
 
@@ -15,7 +17,7 @@ evaluating the preview.
 | --- | --- | ---: | --- |
 | CR-001 | Repository foundation and reproducible packaging | 8 | Completed |
 | CR-002 | Documentation, licensing and project conventions | 8 | Completed |
-| CR-003 | Read-only AWS enforcement | 10 | Planned |
+| CR-003 | Read-only AWS enforcement | 10 | Completed |
 | CR-004 | Remove unsafe infrastructure modification paths | 6 | Planned |
 | CR-005 | Secure local API and filesystem access | 8 | Planned |
 | CR-006 | Data sufficiency and snapshot protection | 12 | Planned |

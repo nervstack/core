@@ -1,18 +1,89 @@
-"""Non-blocking AWS execution pool, adaptive retry config, and partial-failure isolation."""
+"""Guarded AWS service clients, adaptive retries and bounded execution."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock
+from types import MappingProxyType
 from typing import Any, TypeVar
 
 import boto3
+from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.model import OperationModel
 
 T = TypeVar("T")
+
+# Boto3 service names and exact SDK operation names. IAM names can differ.
+READ_ONLY_OPERATIONS = MappingProxyType(
+    {
+        "ec2": frozenset(
+            {
+                "DescribeInstances",
+                "DescribeVolumes",
+                "DescribeSnapshots",
+                "DescribeAddresses",
+                "DescribeNatGateways",
+                "DescribeVpcEndpoints",
+            }
+        ),
+        "rds": frozenset({"DescribeDBInstances"}),
+        "elbv2": frozenset(
+            {
+                "DescribeLoadBalancers",
+                "DescribeTargetGroups",
+                "DescribeTargetHealth",
+                "DescribeTags",
+            }
+        ),
+        "s3": frozenset(
+            {
+                "ListBuckets",
+                "GetBucketLocation",
+                "GetBucketLifecycleConfiguration",
+                "ListMultipartUploads",
+                "ListParts",
+            }
+        ),
+        "cloudwatch": frozenset({"GetMetricData"}),
+        "pricing": frozenset({"GetProducts"}),
+        "ce": frozenset({"GetSavingsPlansCoverage"}),
+        "cost-optimization-hub": frozenset({"ListRecommendations"}),
+        "sts": frozenset({"GetCallerIdentity"}),
+    }
+)
+
+
+class AWSReadOnlyViolation(Exception):
+    """A local policy failure, distinct from retryable SDK and remote IAM errors."""
+
+    def __init__(self, service: str, operation: str) -> None:
+        self.service = service
+        self.operation = operation
+        super().__init__(f"CloudReaper read-only policy blocked {service}:{operation}")
+
+
+class AWSScanInProgress(Exception):
+    """Overlapping scans could share process-wide Moto credentials and transport."""
+
+
+_scan_lock = Lock()
+
+
+@contextmanager
+def exclusive_aws_access() -> Iterator[None]:
+    """Keep CLI/API scans and identity checks out of each other's AWS environment."""
+    if not _scan_lock.acquire(blocking=False):
+        raise AWSScanInProgress("Another CloudReaper AWS scan or identity check is in progress")
+    try:
+        yield
+    finally:
+        _scan_lock.release()
 
 
 @dataclass(frozen=True)
@@ -44,11 +115,23 @@ def create_boto_client(
     region_name: str | None = None,
     session: boto3.Session | None = None,
     config: Config | None = None,
-) -> Any:
-    """Instantiate a boto3 client configured with adaptive retries and connection pooling."""
-    sess = session or boto3.Session()
+) -> BaseClient:
+    """Reject unknown services before credential lookup and guard every modeled call."""
+    if service_name not in READ_ONLY_OPERATIONS:
+        raise AWSReadOnlyViolation(service_name, "CreateClient")
+    sess = session or boto3.DEFAULT_SESSION or boto3.Session()
     cfg = config or build_boto_config()
-    return sess.client(service_name, region_name=region_name, config=cfg)
+    client = sess.client(service_name, region_name=region_name, config=cfg)
+
+    def enforce_read_only(model: OperationModel, **kwargs: Any) -> None:
+        service = model.service_model.service_name
+        if service != service_name or model.name not in READ_ONLY_OPERATIONS[service_name]:
+            raise AWSReadOnlyViolation(service, model.name)
+
+    # This client-local event precedes validation, Stubber, signing and the retry loop.
+    # Paginators and waiters dispatch through the same modeled client operations.
+    client.meta.events.register_first("provide-client-params", enforce_read_only)
+    return client
 
 
 class AWSExecutionPool:
@@ -83,7 +166,7 @@ class AWSExecutionPool:
         merged: list[T] = []
         for (scope, _), outcome in zip(labeled_coros, results, strict=True):
             if isinstance(outcome, BaseException):
-                if isinstance(outcome, (KeyboardInterrupt, SystemExit)):
+                if not isinstance(outcome, Exception) or isinstance(outcome, AWSReadOnlyViolation):
                     raise outcome
                 if isinstance(outcome, ClientError):
                     code = str(outcome.response.get("Error", {}).get("Code", "ClientError"))

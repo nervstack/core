@@ -5,11 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from cloudreaper import __version__
+from cloudreaper.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
 from cloudreaper.cli import _build_settings, _execute_scan, _terraform_dir, _write_pr_bundle
 from cloudreaper.demo import SAMPLE_INFRA
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
@@ -26,6 +27,15 @@ app = FastAPI(
 
 # In-memory cache of ScanReport objects by scan_id for patch preview/apply & PR bundle export
 _REPORT_CACHE: dict[str, ScanReport] = {}
+
+
+@app.exception_handler(AWSReadOnlyViolation)
+@app.exception_handler(AWSScanInProgress)
+async def aws_scan_error(
+    request: Request, exc: AWSReadOnlyViolation | AWSScanInProgress
+) -> JSONResponse:
+    status = 403 if isinstance(exc, AWSReadOnlyViolation) else 409
+    return JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
 class ScanRequest(BaseModel):

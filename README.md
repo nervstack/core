@@ -111,11 +111,19 @@ flowchart TD
 See [how a scan works](docs/architecture.md) for concurrency, pricing,
 classification and storage details.
 
-## Limitations and roadmap
+## AWS safety and limitations
 
-Read-only AWS access is a design goal pending enforcement. The prototype
-lacks reliable telemetry coverage checks, dependency analysis, verified
-Terraform identity and measured savings. The [engineering roadmap](docs/roadmap.md)
+CloudReaper checks each AWS operation against a fixed
+[service and operation inventory](docs/architecture.md#read-only-aws-execution)
+before the SDK sends it. Unknown services, unlisted reads and writes fail
+locally even with broader credentials. Only the isolated Moto seeder writes
+synthetic resources. Demo scanners use the same guard. Run one scan at a time.
+
+Use independent least-privilege IAM. The [example policy](deploy/aws-readonly-audit-policy.json)
+is for review only. Offline tests do not establish live AWS behavior or
+the safety of proposed changes. The prototype lacks reliable telemetry
+coverage checks, dependency analysis, verified Terraform identity and
+measured savings. The [engineering roadmap](docs/roadmap.md)
 prioritizes safety before broader investigation, GitOps and financial validation.
 
 ## Contributing and security

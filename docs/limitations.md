@@ -23,9 +23,13 @@ infrastructure. IDs refer to the [roadmap](roadmap.md).
 
 ## Changes and access
 
-- **AWS access.** Scans are designed for read-only investigation. Enforcement
-  and production AWS behavior remain unverified. The CLI can contact AWS
-  without `--demo`. Keep real credentials out. CR-003, CR-007.
+- **AWS access.** The [application guard](architecture.md#read-only-aws-execution)
+  checks operation identities. It does not filter individual request parameters,
+  restrict which resources a permitted call can return or control SDK credential
+  providers. Reads may cost money and reveal tags, configuration or object keys.
+  Unauthorized SDK follow-up operations also fail closed. Offline tests cover
+  local enforcement. Effective IAM, live endpoints and production behavior
+  remain unverified. The CLI can contact AWS without `--demo`. CR-007.
 - **Terraform.** Literal identifiers and names can be ambiguous. Matching
   does not establish account, region, state, module or instance identity.
   Generated removal blocks can specify `destroy = true`. Successful HCL
@@ -36,9 +40,11 @@ infrastructure. IDs refer to the [roadmap](roadmap.md).
   and export paths, request scans and write files accessible to the process.
   Reports can contain resource names, tags and configuration. Restrict
   filesystem access and keep ports private. CR-005, CR-025.
-- **Demo isolation.** Moto temporarily changes process-wide AWS configuration.
-  Concurrent requests can interfere. Run one scan at a time in a fresh
-  directory, away from other SDK clients. CR-005, CR-007.
+- **Demo isolation.** Moto temporarily changes process-wide AWS configuration
+  and transport. The scan lock covers CloudReaper's shared scan path and live
+  doctor check. Unrelated SDK clients, direct library calls and other processes
+  are outside that lock. Synthetic identities prove nothing about live access.
+  Run one scan at a time in an isolated process and directory. CR-005, CR-007.
 
 ## Estimates and reproducibility
 
