@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
-from collections import defaultdict
+import math
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -74,6 +74,56 @@ def _to_utc(ts: datetime) -> datetime:
     return ts.astimezone(UTC)
 
 
+def telemetry_issue(
+    finding: ResourceFinding,
+    series: MetricSeries | None,
+    observation_time: datetime,
+    lookback_days: int | None = None,
+) -> str | None:
+    """Require every closed UTC hour in [start, anchor), without filling gaps."""
+    spec = _METRIC_SPECS.get(finding.resource_type)
+    if series is None or spec is None:
+        return "Missing CloudWatch telemetry."
+    if (
+        finding.cloud_provider != "aws"
+        or series.resource_id != finding.resource_id
+        or series.region != finding.region
+        or series.metric_name != spec.metric_name
+        or series.unit != spec.unit
+        or series.period_seconds != HOURLY_PERIOD_SECONDS
+    ):
+        return "Unexpected resource, region, metric, unit or sampling period."
+    if not {"unit", "period_seconds"} <= series.model_fields_set:
+        return "Metric unit or sampling period was not supplied."
+    if series.collection_complete is not True or series.collection_issue:
+        return series.collection_issue or "CloudWatch collection completeness is unverified."
+    anchor = _to_utc(observation_time).replace(minute=0, second=0, microsecond=0)
+    start = series.requested_start
+    if (
+        not isinstance(start, datetime)
+        or start.utcoffset() is None
+        or series.requested_end != anchor
+    ):
+        return "Missing, stale or future observation window."
+    duration = anchor - start
+    if duration < timedelta(days=7) or duration.seconds or duration.microseconds:
+        return "At least seven complete days of hourly observations are required."
+    if lookback_days is not None and duration != timedelta(days=lookback_days):
+        return "Telemetry does not cover the requested lookback."
+    if len(series.values) != duration.days * 24 or len(series.timestamps) != len(series.values):
+        return "Incomplete hourly coverage of the requested window."
+    for index, (timestamp, value) in enumerate(zip(series.timestamps, series.values, strict=True)):
+        if timestamp != start + timedelta(hours=index):
+            return "Missing, duplicate, displaced or out-of-order UTC hour."
+        if type(value) not in (int, float) or not 0 <= value <= 2**53:
+            return "Invalid or non-finite metric value."
+        if spec.unit == "Percent" and value > 100:
+            return "CPU utilization exceeds 100%."
+        if spec.unit in {"Count", "Bytes"} and value % 1:
+            return "Expected a nonnegative, exactly representable integer count."
+    return None
+
+
 class CloudWatchMetricsFetcher:
     """Fetches hourly CloudWatch time series in 500-query batches per region."""
 
@@ -93,34 +143,17 @@ class CloudWatchMetricsFetcher:
         lakehouse: Any = None,
     ) -> dict[str, MetricSeries]:
         """Fetch aligned hourly MetricSeries keyed by resource_id across all regions."""
-        days = lookback_days or self.settings.lookback_days
+        days = self.settings.lookback_days if lookback_days is None else lookback_days
         anchor = _to_utc(end_time or datetime.now(UTC)).replace(minute=0, second=0, microsecond=0)
         start_time = anchor - timedelta(days=days)
 
+        # Inventory and persistence currently identify resources by ID alone.
+        # Do not cross regions or reuse a disk cache without a verified account.
+        counts = Counter(f.resource_id for f in findings)
         by_region: dict[str, list[ResourceFinding]] = defaultdict(list)
         for finding in findings:
-            if finding.resource_type in _METRIC_SPECS:
+            if finding.resource_type in _METRIC_SPECS and counts[finding.resource_id] == 1:
                 by_region[finding.region].append(finding)
-
-        if not by_region:
-            return {}
-
-        cache_key: str | None = None
-        if lakehouse is not None and not self.settings.demo_mode:
-            sig = ",".join(
-                sorted(
-                    f"{f.region}:{f.resource_id}"
-                    for f in findings
-                    if f.resource_type in _METRIC_SPECS
-                )
-            )
-            cache_key = f"cw:{days}:{hashlib.sha256(f'{days}:{sig}'.encode()).hexdigest()[:24]}"
-            if (
-                cached := lakehouse.get_cached_metrics(
-                    cache_key, self.settings.metric_cache_ttl_minutes
-                )
-            ) is not None:
-                return cached
 
         tasks = [
             self.runner.run_blocking(
@@ -137,8 +170,6 @@ class CloudWatchMetricsFetcher:
         merged: dict[str, MetricSeries] = {}
         for region_map in regional_maps:
             merged.update(region_map)
-        if lakehouse is not None and cache_key is not None and merged:
-            lakehouse.put_cached_metrics(cache_key, merged)
         return merged
 
     def _fetch_region_metrics(
@@ -148,7 +179,11 @@ class CloudWatchMetricsFetcher:
         start_time: datetime,
         end_time: datetime,
     ) -> dict[str, MetricSeries]:
-        client = create_boto_client("cloudwatch", region)
+        try:
+            client = create_boto_client("cloudwatch", region)
+        except (BotoCoreError, ClientError, OSError):
+            logger.warning("CloudWatch unavailable in %s", region)
+            return {}
         results: dict[str, MetricSeries] = {}
 
         for batch in _chunked(findings, GET_METRIC_DATA_MAX_QUERIES):
@@ -186,49 +221,102 @@ class CloudWatchMetricsFetcher:
                         },
                         "Period": HOURLY_PERIOD_SECONDS,
                         "Stat": spec.stat,
+                        "Unit": spec.unit,
                     },
                     "ReturnData": True,
                 }
             )
 
-        raw_points: dict[str, list[tuple[datetime, float]]] = defaultdict(list)
+        points: dict[str, dict[datetime, float]] = defaultdict(dict)
+        issues: dict[str, str] = {}
+        seen_ids: set[str] = set()
+        tokens: set[str] = set()
         next_token: str | None = None
-
+        batch_issue = None
         try:
             while True:
-                request_kwargs: dict[str, Any] = {
+                request: dict[str, Any] = {
                     "MetricDataQueries": queries,
                     "StartTime": start_time,
                     "EndTime": end_time,
                     "ScanBy": "TimestampAscending",
                 }
                 if next_token:
-                    request_kwargs["NextToken"] = next_token
-
-                response = client.get_metric_data(**request_kwargs)  # type: ignore[attr-defined]
-                for series_result in response.get("MetricDataResults", []):
-                    qid: str = series_result["Id"]
-                    ts_list: list[datetime] = series_result.get("Timestamps", [])
-                    val_list: list[float] = series_result.get("Values", [])
-                    for ts, val in zip(ts_list, val_list, strict=True):
-                        raw_points[qid].append((_to_utc(ts), float(val)))
-
-                next_token = response.get("NextToken")
-                if not next_token:
+                    request["NextToken"] = next_token
+                response = client.get_metric_data(**request)  # type: ignore[attr-defined]
+                results = response["MetricDataResults"]
+                if not isinstance(results, list) or not results or response.get("Messages"):
+                    batch_issue = "Empty, malformed or incomplete CloudWatch page."
                     break
-        except (BotoCoreError, ClientError) as exc:
-            logger.warning("CloudWatch GetMetricData failed in %s: %s", region, exc)
+                page_ids: set[str] = set()
+                for result in results:
+                    qid = result.get("Id")
+                    if qid not in id_to_finding or qid in page_ids:
+                        batch_issue = "Missing, unexpected or repeated CloudWatch query ID."
+                        continue
+                    seen_ids.add(qid)
+                    page_ids.add(qid)
+                    status = result.get("StatusCode")
+                    if status != "Complete" or result.get("Messages"):
+                        issues[qid] = "CloudWatch result was partial or unsuccessful."
+                    timestamps, values = result.get("Timestamps"), result.get("Values")
+                    if (
+                        not isinstance(timestamps, list)
+                        or not isinstance(values, list)
+                        or len(timestamps) != len(values)
+                    ):
+                        issues[qid] = "Missing or misaligned CloudWatch timestamps and values."
+                        continue
+                    samples = points[qid]
+                    for ts, value in zip(timestamps, values, strict=True):
+                        if (
+                            not isinstance(ts, datetime)
+                            or ts.utcoffset() is None
+                            or type(value) not in (int, float)
+                            or not math.isfinite(value)
+                        ):
+                            issues[qid] = "Invalid CloudWatch timestamp or measurement."
+                            continue
+                        ts = _to_utc(ts)
+                        if samples and ts <= next(reversed(samples)):
+                            issues[qid] = "Duplicate or out-of-order CloudWatch observations."
+                        samples.setdefault(ts, float(value))
+                next_token = response.get("NextToken")
+                if next_token is None:
+                    break
+                if not isinstance(next_token, str) or not next_token or next_token in tokens:
+                    batch_issue = "Invalid CloudWatch pagination token."
+                    break
+                tokens.add(next_token)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            logger.warning("CloudWatch GetMetricData failed in %s: %s", region, type(exc).__name__)
+            batch_issue = "CloudWatch request failed or pagination was interrupted."
+        except (KeyError, TypeError, AttributeError, OverflowError, ValueError):
+            batch_issue = "Malformed CloudWatch response."
 
-        aligned: dict[str, MetricSeries] = {}
+        aligned = {}
         for qid, (finding, spec) in id_to_finding.items():
-            points = raw_points.get(qid, [])
-            points.sort(key=lambda item: item[0])
+            samples = points[qid]
+            issue = batch_issue or issues.get(qid)
+            if not issue and qid not in seen_ids:
+                issue = "Missing CloudWatch result ID."
+            if not issue and (
+                not samples
+                or len(samples) * timedelta(hours=1) != end_time - start_time
+                or any(ts != start_time + timedelta(hours=i) for i, ts in enumerate(samples))
+            ):
+                issue = "CloudWatch returned incomplete hourly coverage."
             aligned[finding.resource_id] = MetricSeries(
                 resource_id=finding.resource_id,
+                region=region,
                 metric_name=spec.metric_name,
                 unit=spec.unit,
                 period_seconds=HOURLY_PERIOD_SECONDS,
-                timestamps=[p[0] for p in points],
-                values=[p[1] for p in points],
+                requested_start=start_time,
+                requested_end=end_time,
+                collection_complete=issue is None,
+                collection_issue=issue,
+                timestamps=list(samples),
+                values=list(samples.values()),
             )
         return aligned

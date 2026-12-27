@@ -39,11 +39,14 @@ and review these settings.
   are never merged or rewritten. Review and copy custom rules into the new
   file without replacing any existing rules. Compare with
   `nervstack policy-check --policy .cloudreaper.yaml --json` when migrating.
-  Defaults honor both `ReaperIgnore` and `NervStackIgnore`. Include both
-  keys in custom exclusions if you rely on them.
+  Both `ReaperIgnore` and `NervStackIgnore` remain effective with custom rules.
+  The default production policy blocks every change action.
 - **History.** Defaults now live under `data/nervstack/` with
-  `nervstack.duckdb`, `lake/` and `pricing_cache.json`. Nothing migrates
-  automatically. The old `data/cloudreaper.duckdb`, `data/lake/` and
+  `nervstack.duckdb`, `lake/` and `pricing_cache.json`. Opening a database adds
+  `verdicts.evidence_status` if missing. Old rows remain intact. Reports label
+  them `unverified` and suppress actions, savings and proposals. Existing
+  Parquet files and bundles retain their original contents until replaced.
+  The old `data/cloudreaper.duckdb`, `data/lake/` and
   `data/pricing_cache.json` stay in place. For historical reports, close
   all writers and copy a cleanly closed database to a fresh directory as
   `nervstack.duckdb`. Run `nervstack report --data-dir PATH --json` there.
@@ -55,8 +58,8 @@ and review these settings.
   never repaired automatically. Export DDL as `.sql` or `.txt` outside storage.
 - **Generated text.** Athena DDL now defaults to `nervstack_finops`. Specify
   `--database` and `--bucket` for existing names. Terraform previews use
-  `nervstack-` for schedule tags and lifecycle rule IDs. Review downstream
-  references manually. The rename makes no AWS or Terraform changes.
+  only the [supported gp3 review](architecture.md#from-observations-to-recommendations).
+  Never reuse historical proposals as current recommendations.
 
 ## Adding an AWS read
 
@@ -118,15 +121,16 @@ python -m venv "$work/runtime"
   nervstack scan --demo --output-dir bundle
   nervstack report --json
   nervstack patch --demo
-  python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
+  python -c 'import json; assert json.load(open("bundle/patches.json")) == []'
 )
 ```
 
 The console has no version command. The default two-region example seeds
 14 days of metrics. The resource names and workload patterns are synthetic.
 Timestamps, scan IDs and Moto-generated identifiers vary. The default scan
-should report ten resources and eight local previews. A passing HCL parse
-does not validate ownership, dependencies or safety. Never deploy the sample
+should report ten resources, three protected findings, three with insufficient
+evidence and four observations. Expect zero proposals and $0.00 actionable savings.
+A passing HCL parse does not validate ownership, dependencies or safety. Never deploy the sample
 or generated bundle. Verify that the packaged example and any synthetic
 `--tf-dir` fixture remain byte-for-byte unchanged.
 
@@ -155,7 +159,12 @@ directory and its policy under operator control.
 - POST `{"scan_id":"<id>","export":true}` to `/api/patches/preview` for a
   bundle. Omit `export` to preview only. Match the scan mode. The last 16
   scans are cached in creation order. Missing IDs return 422 and unavailable
-  IDs return 404, including after restart. No preview starts a scan.
+  IDs return 404, including after restart. Cached previews and exports expire
+  15 minutes after the UTC scan start. Expired or inconsistent timestamps
+  return 410 and require a new scan. Preview rechecks local policy and
+  Terraform source against the original findings. A changed proposal returns
+  422. The response includes `scan_started_at` and
+  `provider_evidence_refreshed: false`. Only a new scan collects fresh evidence.
 - GET `/api/scans` or `/api/scans/{scan_id}` for history and detail. Only
   `limit` and `demo=true|false` are accepted. Remove `tf_dir`, `data_dir`,
   `output_dir` and `apply` from clients. Unknown fields and POST query options

@@ -19,7 +19,7 @@ function element(tag, value = "", className = "") {
 function patternBadgeClass(pattern) {
   if (pattern === "zombie" || pattern === "idle_waste") return "badge zombie";
   if (pattern === "periodic_batch") return "badge batch";
-  return "badge healthy";
+  return pattern === "healthy" ? "badge healthy" : "badge";
 }
 
 function renderScan(data) {
@@ -36,12 +36,18 @@ function renderScan(data) {
     resource.append(element("strong", row.name || row.resource_id), element("span", row.region, "region"));
     const pattern = row.workload_pattern || "unknown";
     const badge = element("td");
-    badge.append(element("span", pattern, patternBadgeClass(pattern)));
+    badge.append(element("span", pattern === "zombie" ? "low activity" : pattern, patternBadgeClass(pattern)));
     const action = element("td");
     action.append(element("code", row.recommended_action || "no_action"));
     tr.append(resource, element("td", row.resource_type), badge, action,
       element("td", money.format(row.estimated_monthly_savings_usd), "savings"));
-    tbody.append(tr);
+    const evidence = element("tr");
+    const explanation = element("td", "", "evidence");
+    explanation.colSpan = 5;
+    explanation.append(element("strong", row.evidence_status || "unverified"),
+      " · ", row.rationale || "No verified evidence.");
+    evidence.append(explanation);
+    tbody.append(tr, evidence);
   }
 
   const list = byId("patch-list");
@@ -89,6 +95,9 @@ async function request(path, options, failure, success) {
     } else if (response.status === 404) {
       currentScanId = null;
       message.textContent = "Preview unavailable. Run a new synthetic scan.";
+    } else if (response.status === 410) {
+      currentScanId = null;
+      message.textContent = "Cached evidence expired. Run a new synthetic scan.";
     } else if (response.status === 409) {
       message.textContent = "Another operation is in progress. Try again later.";
     } else if (!response.ok) {
@@ -108,13 +117,15 @@ function runScan() {
   message.textContent = "Analyzing synthetic AWS data…";
   return request("/api/scans", { demo: true, lookback_days: 14 }, "Scan failed.", (data) => {
     renderScan(data);
-    message.textContent = "Completed synthetic scan " + data.scan_id;
+    message.textContent = data.incomplete_inventory?.length
+      ? "Incomplete inventory in " + data.incomplete_inventory.join(", ")
+      : "Completed synthetic scan " + data.scan_id;
   });
 }
 
 function exportBundle() {
   if (!currentScanId) return;
-  message.textContent = "Checking previews and exporting review bundle…";
+  message.textContent = "Checking local policy and source against the cached scan…";
   return request("/api/patches/preview", { scan_id: currentScanId, export: true },
     "Bundle export failed.", (data) => {
       if (!Number.isInteger(data.patch_count) || data.scan_id !== currentScanId) {

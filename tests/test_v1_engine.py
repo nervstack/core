@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from nervstack.cli import app
 from nervstack.config import Settings
+from nervstack.demo.seed_moto import build_hourly_series
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.scanners.base import AsyncScanRunner
@@ -45,24 +46,41 @@ def test_tolerant_runner_and_metric_ttl_cache(tmp_path: Path) -> None:
         parquet_dir=tmp_path / "lake",
     )
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-    series = MetricSeries(
-        resource_id="i-cache01",
-        metric_name="CPUUtilization",
-        unit="Percent",
-        timestamps=[now - timedelta(hours=1), now],
-        values=[1.2, 1.4],
-    )
+    series = build_hourly_series("i-cache01", "CPUUtilization", "Percent", 336, "zombie", now)
     with FinOpsLakehouse(settings=settings) as lake:
         lake.put_cached_metrics("cw:14:abc", {"i-cache01": series})
         hit = lake.get_cached_metrics("cw:14:abc", ttl_minutes=30)
         miss = lake.get_cached_metrics("cw:14:abc", ttl_minutes=0)
 
-    assert hit is not None and hit["i-cache01"].values == [1.2, 1.4]
+        assert hit is not None and hit["i-cache01"] == series
+        legacy = MetricSeries(
+            resource_id=series.resource_id,
+            metric_name=series.metric_name,
+            unit=series.unit,
+            period_seconds=3600,
+            timestamps=series.timestamps,
+            values=series.values,
+        )
+        lake.put_cached_metrics("legacy", {legacy.resource_id: legacy})
+        assert lake.get_cached_metrics("legacy", 30) is None
+        for change in (
+            {"collection_complete": False},
+            {"requested_start": None},
+            {"requested_end": now - timedelta(hours=1)},
+        ):
+            lake.put_cached_metrics("test", {"i-cache01": series.model_copy(update=change)})
+            assert lake.get_cached_metrics("test", 30) is None
+        lake._conn.execute(
+            "UPDATE metric_cache SET cached_at = CURRENT_TIMESTAMP - INTERVAL '31 minutes'"
+        )
+        assert lake.get_cached_metrics("cw:14:abc", 30) is None
     assert miss is None
 
 
-def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
-    """Verify gp2->gp3 and NAT->S3 VPC Gateway Endpoint verdicts and AST-valid HCL."""
+def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(
+    tmp_path: Path, gp2_volume: ResourceFinding
+) -> None:
+    """Only the data volume supports a proposal. Egress cannot attribute traffic to S3."""
     tf_file = tmp_path / "network_storage.tf"
     tf_file.write_text(
         'resource "aws_ebs_volume" "app_data" {\n'
@@ -77,16 +95,6 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
         "}\n",
         encoding="utf-8",
     )
-    vol = ResourceFinding(
-        resource_id="vol-gp201",
-        resource_type=ResourceType.EBS_VOLUME,
-        region="us-east-1",
-        name="app-data-gp2",
-        state="in-use",
-        monthly_cost_usd=10.0,
-        estimated_monthly_savings_usd=2.0,
-        metadata={"volume_type": "gp2", "size_gb": 100},
-    )
     nat = ResourceFinding(
         resource_id="nat-active01",
         resource_type=ResourceType.NAT_GATEWAY,
@@ -97,24 +105,22 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
         metadata={"vpc_id": "vpc-111", "has_s3_gateway_endpoint": False},
     )
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-    nat_series = MetricSeries(
-        resource_id="nat-active01",
-        metric_name="BytesOutToDestination",
-        unit="Bytes",
-        timestamps=[now - timedelta(hours=167 - i) for i in range(168)],
-        values=[50_000.0] * 168,
+    nat_series = build_hourly_series(
+        "nat-active01", "BytesOutToDestination", "Bytes", 168, "zero", now
     )
-
+    nat_series.values = [50_000.0] * 168
     findings, verdicts = WorkloadDetector().analyze_findings(
-        [vol, nat], {"nat-active01": nat_series}
+        [gp2_volume, nat], {"nat-active01": nat_series}, observation_time=now
     )
-    by_id = {v.resource_id: v for v in verdicts}
-    assert by_id["vol-gp201"].recommended_action == ActionType.UPGRADE_GP3
-    assert by_id["nat-active01"].recommended_action == ActionType.ADD_VPC_ENDPOINT
+    assert verdicts[0].recommended_action == ActionType.UPGRADE_GP3
+    assert verdicts[1].recommended_action == ActionType.NO_ACTION
+    assert verdicts[1].workload_pattern == "healthy" and "S3 traffic" in verdicts[1].rationale
+    assert findings[1].estimated_monthly_savings_usd == 0
 
     engine = TerraformPatchEngine(tmp_path)
     original = tf_file.read_bytes()
     patches = engine.generate_patches(findings, verdicts)
+    assert len(patches) == 1
     for patch in patches:
         guidance = " ".join(patch.rollback_steps).lower()
         assert "review" in guidance and "terraform " not in guidance and "git " not in guidance
@@ -122,7 +128,7 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(tmp_path: Path) -> None:
     assert tf_file.read_bytes() == original
     patched_hcl = next(iter(rendered.values()))
     assert 'type              = "gp3"' in patched_hcl
-    assert 'resource "aws_vpc_endpoint" "egress_nat_s3_gateway"' in patched_hcl
+    assert "aws_vpc_endpoint" not in patched_hcl
 
 
 def test_doctor_cli_demo_mode(tmp_path: Path) -> None:

@@ -101,6 +101,7 @@ def build_hourly_series(
     pattern: str,
     end_time: datetime | None = None,
     seed: int = 42,
+    region: str = PRIMARY_REGION,
 ) -> MetricSeries:
     """Construct an aligned hourly MetricSeries for zombie, batch, or zero workloads."""
     anchor = (end_time or datetime.now(UTC)).replace(minute=0, second=0, microsecond=0)
@@ -134,6 +135,10 @@ def build_hourly_series(
         metric_name=metric_name,
         unit=unit,
         period_seconds=3600,
+        region=region,
+        requested_start=start_time,
+        requested_end=anchor,
+        collection_complete=True,
         timestamps=timestamps,
         values=values,
     )
@@ -278,12 +283,12 @@ def _seed_aws_resources(seed: int) -> SeededEnvironment:
         )["VolumeId"]
         unattached_volumes.append(vol_id)
 
-    # 5. Two stale standalone EBS snapshots
+    # 5. Two snapshots of an available volume
     stale_snapshots: list[str] = []
     for snap_name in ("legacy-db-backup-2025-q1", "legacy-db-backup-2025-q2"):
         snap_id: str = ec2_primary.create_snapshot(
             VolumeId=unattached_volumes[0],
-            Description=f"Orphaned snapshot {snap_name}",
+            Description=f"Recovery snapshot {snap_name}",
             TagSpecifications=[
                 {
                     "ResourceType": "snapshot",
@@ -327,7 +332,14 @@ def _seed_aws_resources(seed: int) -> SeededEnvironment:
         "AWS/EC2",
         "InstanceId",
         build_hourly_series(
-            zombie_2_id, "CPUUtilization", "Percent", cw_hours, "zombie", now, seed + 1
+            zombie_2_id,
+            "CPUUtilization",
+            "Percent",
+            cw_hours,
+            "zombie",
+            now,
+            seed + 1,
+            SECONDARY_REGION,
         ),
     )
     total_points += _publish_metric_series(
@@ -385,6 +397,7 @@ def generate_30day_demo_metrics(
             "zombie",
             now,
             seed + 1,
+            SECONDARY_REGION,
         ),
         build_hourly_series(
             env.batch_instance_id,

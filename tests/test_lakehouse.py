@@ -130,9 +130,10 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
         offenders = lake.get_top_offenders("scan-2026-12-16-01", limit=10)
         by_id = {row["resource_id"]: row for row in offenders}
         assert by_id[zombie_id]["workload_pattern"] == "zombie"
-        assert by_id[zombie_id]["recommended_action"] == "terminate"
+        assert by_id[zombie_id]["recommended_action"] == "no_action"
         assert by_id[batch_id]["workload_pattern"] == "periodic_batch"
-        assert by_id[batch_id]["recommended_action"] == "schedule_stop"
+        assert by_id[batch_id]["recommended_action"] == "no_action"
+        assert all(row["estimated_monthly_savings_usd"] == 0 for row in offenders)
 
         # Confirm metric series query returns ascending timestamps
         series = lake.get_metric_series_for_resource(batch_id, "scan-2026-12-16-01")
@@ -217,3 +218,53 @@ def test_lakehouse_scan_trend_validation_and_athena_ddl(lake_settings: Settings)
         assert "PARTITIONED BY (scan_date STRING, region STRING)" in ddl
         assert "s3://nervstack-finops-lake/findings/" in ddl
         assert "MSCK REPAIR TABLE nervstack_finops.findings;" in ddl
+
+
+def test_legacy_rows_preserved_but_ineligible_in_reports_and_exports(lake_settings):
+    scan = ScanReport(
+        scan_id="prior",
+        findings=[
+            ResourceFinding(
+                resource_id="snap-old",
+                resource_type="ebs_snapshot",
+                region="us-east-1",
+                monthly_cost_usd=5,
+                estimated_monthly_savings_usd=5,
+            ),
+        ],
+    )
+    with FinOpsLakehouse(lake_settings) as lake:
+        lake.ingest_report(scan)
+    with duckdb.connect(str(lake_settings.duckdb_path)) as db:
+        db.execute("ALTER TABLE verdicts DROP COLUMN evidence_status")
+        db.execute("""
+            INSERT INTO verdicts VALUES (
+                'prior','snap-old','zombie','delete',1,0,0,0,'Old deletion rationale'
+            );
+            UPDATE scans SET total_potential_savings_usd = 5;
+            UPDATE findings SET estimated_monthly_savings_usd = 5;
+            INSERT INTO terraform_patches VALUES (
+                'prior','snap-old','old.tf','aws_ebs_snapshot.old',1,3,'delete',
+                'original','obsolete','obsolete',5,'high','[]'
+            )
+        """)
+    with FinOpsLakehouse(lake_settings) as lake:
+        assert lake.get_scan_trend()[0]["unverified_count"] == 1
+        assert lake.get_scan_trend()[0]["total_potential_savings_usd"] == 0
+        assert lake.get_waste_summary_by_service()[0]["potential_savings_usd"] == 0
+        assert lake.get_patches_for_scan() == []
+        (row,) = lake.get_top_offenders()
+        assert row["monthly_cost_usd"] == 5 and row["estimated_monthly_savings_usd"] == 0
+        assert row["recommended_action"] == "no_action" and row["evidence_status"] == "unverified"
+        assert "Historical" in row["rationale"]
+        assert lake._conn.execute("SELECT recommended_action FROM verdicts").fetchone() == (
+            "delete",
+        )
+        assert lake._conn.execute("SELECT COUNT(*) FROM terraform_patches").fetchone() == (1,)
+        roots = lake.export_parquet_lake("prior")
+        file = next(roots["findings"].rglob("*.parquet"))
+        assert duckdb.sql(
+            "SELECT estimated_monthly_savings_usd, recommended_action, evidence_status "
+            "FROM read_parquet(?)",
+            params=[str(file)],
+        ).fetchall() == [(0, "no_action", "unverified")]

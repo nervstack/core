@@ -86,8 +86,8 @@ def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     bundle = tmp_path / "bundle"
     assert "Synthetic demo" in (bundle / "PR_SUMMARY.md").read_text(encoding="utf-8")
     patches = json.loads((bundle / "patches.json").read_text(encoding="utf-8"))
-    assert len(patches) == 8
-    assert {Path(p["target_file"]) for p in patches} == {Path("sample_infra/main.tf")}
+    assert patches == []
+    assert "Protected recovery snapshot" in (bundle / "PR_SUMMARY.md").read_text()
     assert (tmp_path / "nervstack.duckdb").is_file()
     assert list((tmp_path / "lake").rglob("*.parquet"))
 

@@ -9,6 +9,13 @@ protected_environments:
   - prod
 blocked_actions_in_protected_env:
   - terminate
+  - delete
+  - rightsize
+  - schedule_stop
+  - release
+  - abort_multipart
+  - upgrade_gp3
+  - add_vpc_endpoint
 excluded_name_prefixes:
   - core-
   - prod-db-

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal
@@ -23,11 +24,12 @@ from nervstack.config import Settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.paths import PathError, directory, separate
-from nervstack.schemas import ScanReport, StrictSchema
+from nervstack.schemas import ScanReport, StrictSchema, utc_now
 from nervstack.storage.lakehouse import FinOpsLakehouse, validate_storage
 
 _DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard"
 _CACHE_LIMIT = 16
+_PREVIEW_MAX_AGE = timedelta(minutes=15)
 _operation_lock = Lock()
 
 
@@ -148,8 +150,31 @@ def stylesheet() -> Response:
     return Response((_DASHBOARD / "dashboard.css").read_bytes(), media_type="text/css")
 
 
-def _preview_report(local: LocalAPI, report: ScanReport, export: bool) -> None:
-    rendered = TerraformPatchEngine(local.workspace).preview_patched_files(report.patches)
+def _require_recent_scan(report: ScanReport) -> None:
+    """Bound evidence age from scan start, independent of cache insertion or preview time."""
+    now = utc_now()
+    if (
+        report.completed_at is None
+        or not report.started_at <= report.completed_at <= now
+        or now - report.started_at >= _PREVIEW_MAX_AGE
+        or any(
+            not report.started_at <= f.discovered_at <= report.completed_at for f in report.findings
+        )
+    ):
+        raise HTTPException(410, "Cached evidence is stale or unverifiable. Run a new scan.")
+
+
+def _preview_report(
+    local: LocalAPI, report: ScanReport, export: bool, *, cached: bool = False
+) -> None:
+    engine = TerraformPatchEngine(local.workspace)
+    # Recheck local policy and HCL against the original observations. No provider refresh.
+    if engine.generate_patches(report.findings, report.verdicts) != report.patches:
+        raise TerraformPreviewError("Proposals changed. Run a new scan.")
+    rendered = engine.preview_patched_files(report.patches)
+    if cached:
+        # Rendering can cross the expiry boundary.
+        _require_recent_scan(report)
     if export:
         _write_pr_bundle(local.export, report, report.patches, rendered)
 
@@ -178,6 +203,11 @@ async def create_scan(req: ScanRequest, local: Local) -> dict[str, Any]:
         "total_potential_savings_usd": report.total_potential_savings_usd,
         "waste_by_service": by_service,
         "offenders": offenders,
+        "incomplete_inventory": [
+            w["scope"]
+            for w in report.warnings
+            if w["scope"] not in {"savings_plans", "policy_guardrail"}
+        ],
         "verdicts": [v.model_dump(mode="json") for v in report.verdicts],
         "patches": [p.model_dump(mode="json") for p in report.patches],
     }
@@ -218,12 +248,15 @@ async def preview_patches(req: PatchPreviewRequest, local: Local) -> dict[str, A
     report = local.reports.get((req.demo, req.scan_id))
     if report is None:
         raise HTTPException(404, "Scan unavailable for preview.")
+    _require_recent_scan(report)
     with FinOpsLakehouse(settings=settings) as lake:
         if not lake.has_scan(req.scan_id):
             raise HTTPException(404, "Scan unavailable for preview.")
-    _preview_report(local, report, req.export)
+    _preview_report(local, report, req.export, cached=True)
     return {
         "scan_id": report.scan_id,
+        "scan_started_at": report.started_at.isoformat(),
+        "provider_evidence_refreshed": False,
         "patch_count": len(report.patches),
         "patches": [p.model_dump(mode="json") for p in report.patches],
     }

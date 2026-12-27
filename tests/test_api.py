@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import secrets
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
-import hcl2
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -77,6 +77,8 @@ def test_health_and_dashboard_html(client: TestClient, token: str, no_work: Mock
     assert token not in page.text + js + health.text
     assert 'Authorization: "Bearer "' in js and "export: true" in js and PREVIEW in js
     assert js.count("runScan(") == 1 and 'addEventListener("click", runScan)' in js
+    assert "response.status === 410" in js and "Cached evidence expired" in js
+    assert "row.evidence_status" in js and "row.rationale" in js
     assert "textContent" in js and "replaceChildren" in js
     for forbidden in (
         "innerHTML",
@@ -263,14 +265,24 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         assert scan.headers["cache-control"] == "no-store" and token not in scan.text
         data = scan.json()
         scan_id = data["scan_id"]
-        assert len(data["patches"]) == 8 and len(data["offenders"]) == 10
-        assert data["total_potential_savings_usd"] > 1200.0 and data["account_mode"] == "demo"
+        assert data["patches"] == [] and len(data["offenders"]) == 10
+        assert data["total_potential_savings_usd"] == 0 and data["account_mode"] == "demo"
         assert source.read_bytes() == original
-        assert len(json.loads((bundle / "patches.json").read_text())) == 8
+        assert json.loads((bundle / "patches.json").read_text()) == []
         assert (bundle / "remediation.patch").exists() and (bundle / "PR_SUMMARY.md").exists()
         assert [row["scan_id"] for row in client.get(SCANS).json()["scans"]] == [scan_id]
         detail = client.get(f"{SCANS}/{scan_id}?limit=1").json()
-        assert len(detail["patches"]) == 8 and len(detail["offenders"]) == 1
+        assert detail["patches"] == [] and len(detail["offenders"]) == 1
+        rows = client.get(f"{SCANS}/{scan_id}").json()["offenders"]
+        assert rows == data["offenders"]
+        assert data["total_monthly_spend_usd"] == 1260.99
+        trend = client.get(SCANS).json()["scans"][0]
+        assert trend["protected_count"] == 3 and trend["insufficient_count"] == 3
+        assert sum(row["evidence_status"] == "observed" for row in rows) == 4
+        assert sum(row["workload_pattern"] == "periodic_batch" for row in rows) == 1
+        assert all(row["rationale"] and row["recommended_action"] == "no_action" for row in rows)
+        snapshots = [r for r in rows if r["resource_type"] == "ebs_snapshot"]
+        assert len(snapshots) == 2 and all(r["evidence_status"] == "protected" for r in snapshots)
         assert client.get(SCANS + "/scan-does-not-exist").status_code == 404
 
         unexpected = Mock(side_effect=AssertionError("Preview started another scan"))
@@ -278,14 +290,20 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         body = {"scan_id": scan_id, "export": True}
         (bundle / "patches.json").unlink()
         response = client.post(PREVIEW, json=body)
-        assert response.json() == {"scan_id": scan_id, "patch_count": 8, "patches": data["patches"]}
+        assert response.json() == {
+            "scan_id": scan_id,
+            "patch_count": 0,
+            "patches": data["patches"],
+            "scan_started_at": client.app.state.local.reports[True, scan_id].started_at.isoformat(),
+            "provider_evidence_refreshed": False,
+        }
         assert json.loads((bundle / "patches.json").read_text()) == data["patches"]
-        assert "+removed {" in (bundle / "remediation.patch").read_text()
+        assert not (bundle / "remediation.patch").read_bytes()
         assert "For review only" in (bundle / "PR_SUMMARY.md").read_text()
         assert all(token not in f.read_text() for f in bundle.iterdir())
         patches = [TerraformPatch.model_validate(p) for p in data["patches"]]
         rendered = TerraformPatchEngine(workspace).preview_patched_files(patches)
-        assert "removed" in hcl2.loads(rendered["infra/main.tf"])
+        assert rendered == {}
         assert source.read_bytes() == original
 
         bundle.rename("previous")
@@ -320,7 +338,7 @@ def test_api_demo_defaults(client: TestClient) -> None:
     assert response.status_code == 200 and response.json()["account_mode"] == "demo"
     scan_id = response.json()["scan_id"]
     preview = client.post(PREVIEW, json={"scan_id": scan_id})
-    assert preview.status_code == 200 and preview.json()["patch_count"] == 8
+    assert preview.status_code == 200 and preview.json()["patch_count"] == 0
     assert not Path("bundle").exists()
     assert (SAMPLE_INFRA / "main.tf").read_bytes() == original
 
@@ -335,6 +353,7 @@ def test_live_opt_in_and_cache_context(token: str, monkeypatch: pytest.MonkeyPat
         assert tf_dir == Path("infra").absolute()
         mode = "demo" if settings.demo_mode else "live"
         report = ScanReport(scan_id=f"scan-{secrets.token_hex(16)}", account_mode=mode)
+        report.completed_at = report.started_at
         with FinOpsLakehouse(settings) as lake:
             lake.ingest_report(report)
         return report, {}
@@ -407,3 +426,92 @@ def test_workspace_change_requires_restart(
         assert client.post(SCANS, json={}).status_code == 422
         assert client.get(SCANS).status_code == 422
     no_work.assert_not_called()
+
+
+@pytest.fixture
+def cached_volume(token, monkeypatch, gp2_volume):
+    """A reviewable proposal whose inventory took two minutes to collect."""
+    from nervstack.ml.detector import WorkloadDetector
+
+    workspace = Path("infra")
+    workspace.mkdir()
+    monkeypatch.setenv("NERVSTACK_TF_DIR", str(workspace))
+    (workspace / "main.tf").write_text(
+        'resource "aws_ebs_volume" "data" {\n'
+        '  availability_zone = "us-east-1a"\n  size = 100\n  type = "gp2"\n'
+        '  tags = { Name = "app-data-gp2" }\n}\n'
+    )
+    start = datetime(2026, 11, 17, 10, 0, tzinfo=UTC)
+    gp2_volume.discovered_at = start + timedelta(minutes=1)
+    monkeypatch.setattr(server, "utc_now", lambda: start + timedelta(minutes=3))
+    findings, verdicts = WorkloadDetector().analyze_findings([gp2_volume], {})
+    patches = TerraformPatchEngine(workspace).generate_patches(findings, verdicts)
+    report = ScanReport(
+        scan_id="cached",
+        started_at=start,
+        completed_at=start + timedelta(minutes=2),
+        findings=findings,
+        verdicts=verdicts,
+        patches=patches,
+    )
+    with client_for(token) as client:
+        local = client.app.state.local
+        local.remember(True, report)
+        with FinOpsLakehouse(settings=local.settings(True)) as lake:
+            lake.ingest_report(report)
+        yield client, report
+
+
+def test_cache_cannot_override_policy_or_protection(cached_volume):
+    client, report = cached_volume
+    assert client.post(PREVIEW, json={"scan_id": "cached"}).json()["patch_count"] == 1
+    policy = Path(".nervstack.yaml")
+    policy.write_text("excluded_name_prefixes: [app-]")
+    request = {"scan_id": "cached", "export": True}
+    assert client.post(PREVIEW, json=request).status_code == 422
+    policy.write_text("{}")
+    report.verdicts[0].evidence_status = "unverified"
+    assert client.post(PREVIEW, json=request).status_code == 422
+    assert not Path("bundle").exists()
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_cached_preview_expiry_is_fixed_at_scan_start(cached_volume, monkeypatch, export):
+    client, report = cached_volume
+    unexpected = AsyncMock(side_effect=AssertionError("Preview started another scan"))
+    monkeypatch.setattr(server, "_execute_scan", unexpected)
+    expires = report.started_at + timedelta(minutes=15)
+    clock = Mock(return_value=expires - timedelta(microseconds=1))
+    monkeypatch.setattr(server, "utc_now", clock)
+    body = {"scan_id": report.scan_id}
+    fresh = client.post(PREVIEW, json=body)
+    assert fresh.status_code == 200 and fresh.json()["patch_count"] == 1
+    assert fresh.json()["provider_evidence_refreshed"] is False
+    clock.return_value = expires
+    expired = client.post(PREVIEW, json={**body, "export": export})
+    assert expired.status_code == 410 and "Run a new scan" in expired.json()["detail"]
+    assert not Path("bundle").exists()
+    assert client.get(f"{SCANS}/{report.scan_id}").status_code == 200
+    unexpected.assert_not_called()
+
+
+def test_expiry_during_local_recheck_prevents_export(cached_volume, monkeypatch):
+    client, report = cached_volume
+    expires = report.started_at + timedelta(minutes=15)
+    clock = Mock(side_effect=[expires - timedelta(seconds=1), expires])
+    monkeypatch.setattr(server, "utc_now", clock)
+    response = client.post(PREVIEW, json={"scan_id": report.scan_id, "export": True})
+    assert response.status_code == 410 and not Path("bundle").exists()
+
+
+@pytest.mark.parametrize("invalid", ["future", "incomplete", "old_finding"])
+def test_unverifiable_cached_timestamps(cached_volume, invalid):
+    client, report = cached_volume
+    if invalid == "future":
+        report.completed_at = report.started_at + timedelta(days=1)
+    elif invalid == "incomplete":
+        report.completed_at = None
+    else:
+        report.findings[0].discovered_at = report.started_at - timedelta(days=1)
+    response = client.post(PREVIEW, json={"scan_id": report.scan_id, "export": True})
+    assert response.status_code == 410 and not Path("bundle").exists()

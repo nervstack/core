@@ -48,19 +48,18 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
     assert (pr_dir / "PR_SUMMARY.md").exists()
 
     patches_data = json.loads((pr_dir / "patches.json").read_text(encoding="utf-8"))
-    assert len(patches_data) == 8
+    assert patches_data == []
+    assert "[protected]" in scan_res.output and "[insufficient]" in scan_res.output
     assert source.read_bytes() == original
 
     preview = runner.invoke(
         app, ["patch", "--demo", "--tf-dir", str(tf_copy_dir), "--output-dir", "preview"]
     )
     assert preview.exit_code == 0, preview.output
-    assert "--- a/infra/main.tf" in preview.output
-    assert "+++ b/infra/main.tf" in preview.output
-    assert "+removed {" in preview.output
+    assert "No eligible Terraform proposals" in preview.output
     bundle = tmp_path / "preview"
-    assert len(json.loads((bundle / "patches.json").read_text())) == 8
-    assert "+removed {" in (bundle / "remediation.patch").read_text()
+    assert json.loads((bundle / "patches.json").read_text()) == []
+    assert not (bundle / "remediation.patch").read_bytes()
     summary = (bundle / "PR_SUMMARY.md").read_text()
     assert "Synthetic demo" in summary and "For review only" in summary
     assert "Savings are estimates" in summary
@@ -73,7 +72,11 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
     assert report_res.exit_code == 0, report_res.output
     report_payload = json.loads(report_res.output)
     assert len(report_payload["waste_by_service"]) > 0
-    assert len(report_payload["top_offenders"]) > 0
+    assert len(report_payload["top_offenders"]) == 10
+    assert all(
+        row["evidence_status"] and row["rationale"] for row in report_payload["top_offenders"]
+    )
+    assert report_payload["scan_trend"][0]["total_potential_savings_usd"] == 0
 
     ddl_res = runner.invoke(
         app,

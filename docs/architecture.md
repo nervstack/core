@@ -137,10 +137,10 @@ produce warnings or empty results, so a finished scan can be incomplete.
 | --- | --- |
 | `ec2_ebs.py` | Running EC2 instances, available EBS volumes, selected attached gp2 volumes, self-owned snapshots filtered by age or source volume, unassociated Elastic IPs |
 | `rds.py` | RDS DB instances filtered by status |
-| `network_s3.py` | NAT gateways and S3 endpoint context, active ELBv2 load balancers and target counts, S3 buckets with stale multipart uploads and no detected abort rule |
+| `network_s3.py` | NAT gateways and S3 endpoint context, active ELBv2 load balancers and target counts, S3 multipart observations, lifecycle status and collection gaps |
 
 `scanners/cloudwatch.py` groups queries by region, batches GetMetricData
-requests and sorts returned samples by timestamp. Each supported resource
+requests and asks for ascending timestamps. Each supported resource
 gets **one hourly signal**.
 
 | Resource | Metric | Statistic |
@@ -149,39 +149,47 @@ gets **one hourly signal**.
 | RDS | DatabaseConnections | Maximum |
 | NAT gateway | BytesOutToDestination | Sum |
 
-Live collection can reuse a DuckDB metric cache keyed by lookback and
-regional resource IDs. Demo scans bypass it. The merged series map uses
-resource ID alone, so equal IDs in different regions can collide.
+A scan anchors collection at the start of the current UTC hour. The requested
+window ends there, exclusively. Every hour must have exactly one observation,
+including the last closed hour. Seven days (168 buckets) is the minimum for
+one weekly cycle. Missing hours, stale or future samples, invalid values,
+mismatched identities, incompatible units or periods and incomplete results
+skip ML. There is no interpolation. Interrupted pages retain usable samples
+for investigation. Equal IDs across regions cannot share evidence. Scans
+bypass the disk metric cache because it lacks verified account identity.
 
 ## From observations to recommendations
 
-1. Inventory assigns estimated monthly USD costs. The pricing catalog uses
-   cached rates, AWS Pricing lookups and fallbacks for EC2 and RDS. It
-   assumes 730 hours per month and uses fixed hourly or storage rates for
-   other services.
-2. `ml/detector.py` combines statistics and explicit rules. EC2 checks idle
-   streaks, peaks, burst ratios, daily and weekly autocorrelation and a
-   statsmodels Holt-Winters forecast with fallbacks. A batch pattern can
-   lead to scheduled stops before termination rules run. RDS and NAT rules
-   use different connection and traffic thresholds. The scikit-learn
-   Isolation Forest anomaly fraction is computed but does not select actions.
-   Other resources use structural checks. Action-specific ratios or caps
-   convert cost into estimated savings.
-3. `policy.py` loads the working directory's `.nervstack.yaml`, falling back to
-   the legacy policy and then embedded defaults. Tag and name exclusions,
-   protected environment actions, a
-   monthly cost ceiling and a count limit can suppress actions and zero
-   their savings. This happens before Terraform matching, so an unmatched
-   recommendation can consume a slot.
-4. `scanners/commitments.py` summarizes potential EC2 savings and attempts
-   Cost Explorer and Cost Optimization Hub reads in live mode. The report
-   carries advisory text. This step does not reconcile a bill.
+The detector retains peaks, idle runs, autocorrelation and Holt-Winters
+forecasts for valid windows. A complete single signal supports an observation.
+It cannot justify removal, scheduling, rightsizing or an endpoint. The API
+and reports expose `evidence_status` and `rationale`. Only `eligible` findings
+can carry actionable savings. Policy checks include ignore tags, names,
+protected environments, per-patch cost and proposal count. They apply
+before matching. An unmatched recommendation can consume a slot.
+
+The sole proposal is a gp3 data-volume review. The local convention
+`NervStackReview=gp3` on the named volume requests review only. Both the
+volume and running instance must have the same `Owner` and a matching
+`Environment` of dev, development, test, sandbox or staging. The scanner
+requires a single confirmed non-root attachment in the same zone, disabled
+multi-attach and consistent gp2 IOPS for 1–1,000 GiB. Recovery and policy
+exclusions apply to both resources. Operators must confirm identity,
+ownership, dependencies, performance and recovery before deciding.
+
+The model uses [EBS example rates](https://aws.amazon.com/ebs/pricing/)
+of $0.10 and $0.08 per GiB-month. It deducts $0.04 per additional MiB/s-month
+above the 125 MiB/s baseline to preserve the [gp2 throughput ceiling](https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html)
+of 128 MiB/s through 170 GiB or 250 MiB/s above that. Only positive estimates
+qualify. EC2 and RDS costs use a 730-hour month with cached rates, AWS Pricing
+lookups or fallbacks. Estimates do not reconcile a bill.
 
 ## Terraform and local outputs
 
 `iac/terraform_patcher.py` indexes local resource blocks using python-hcl2
-and source spans. It filters by type, checks identifier or bucket literals,
-then tries the Name tag. A claimed address is skipped on subsequent matches.
+and source spans. It requires a unique literal volume name, matching size
+and zone, literal gp2 type and compatible tags. It skips ambiguous blocks,
+instance expansion, lifecycle overrides and explicit performance settings.
 The engine checks the syntax of each proposal and renders changes together
 in memory, working from the bottom of each file. It never rewrites source or
 runs Terraform. A finding can have no matching patch. The optional review

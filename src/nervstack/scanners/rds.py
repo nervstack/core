@@ -29,7 +29,7 @@ class RDSScanner(BaseScanner):
         instances = paginate_sync(client, "describe_db_instances", "DBInstances")
 
         for db in instances:
-            status: str = db.get("DBInstanceStatus", "available")
+            status: str = db.get("DBInstanceStatus", "unknown")
             if status.lower() in SKIPPED_DB_STATUSES:
                 continue
 
@@ -38,7 +38,9 @@ class RDSScanner(BaseScanner):
             engine: str = db.get("Engine", "unknown")
             allocated_gb: int = int(db.get("AllocatedStorage", 0))
             multi_az: bool = bool(db.get("MultiAZ", False))
-            replica_source: str | None = db.get("ReadReplicaSourceDBInstanceIdentifier")
+            replica_source: str | None = db.get("ReadReplicaSourceDBInstanceIdentifier") or db.get(
+                "ReadReplicaSourceDBClusterIdentifier"
+            )
             tags = extract_tags(db.get("TagList"))
 
             compute_cost = self.pricing.estimate_monthly_cost(
@@ -61,14 +63,18 @@ class RDSScanner(BaseScanner):
                     instance_type_or_tier=db_class,
                     state=status,
                     monthly_cost_usd=total_monthly_cost,
-                    # Savings stay 0.0 until CloudWatch DatabaseConnections + ML verify idleness
                     estimated_monthly_savings_usd=0.0,
                     tags=tags,
                     metadata={
                         "engine": engine,
                         "engine_version": db.get("EngineVersion"),
                         "allocated_storage_gb": allocated_gb,
-                        "multi_az": multi_az,
+                        "multi_az": db.get("MultiAZ"),
+                        "deletion_protection": db.get("DeletionProtection"),
+                        "read_replicas": db.get("ReadReplicaDBInstanceIdentifiers"),
+                        "replica_clusters": db.get("ReadReplicaDBClusterIdentifiers"),
+                        "replica_mode": db.get("ReplicaMode"),
+                        "secondary_availability_zone": db.get("SecondaryAvailabilityZone"),
                         "is_read_replica": replica_source is not None,
                         "replica_source": replica_source,
                     },

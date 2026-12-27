@@ -23,7 +23,6 @@ from nervstack.schemas import (
     MLVerdict,
     ResourceFinding,
     ResourceType,
-    RiskLevel,
     TerraformPatch,
     WorkloadPattern,
 )
@@ -37,7 +36,7 @@ def _check_recovery_guidance(patches: list[TerraformPatch]) -> None:
 
 
 def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
-    """Verify all 8 sample_infra blocks patch cleanly and round-trip through python-hcl2."""
+    """The eight indexed synthetic blocks do not justify any proposals."""
 
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
 
@@ -60,41 +59,12 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
             return [patches, rendered]
 
     patches, rendered = asyncio.run(_run())  # type: ignore[misc]
-    assert len(patches) == 8
-    _check_recovery_guidance(patches)
+    assert patches == [] and rendered == {}
     assert (SAMPLE_INFRA / "main.tf").read_bytes() == original
-    assert "sample_infra/main.tf" in rendered
-
-    by_addr = {p.resource_block: p for p in patches}
-
-    # Periodic batch worker gets non-destructive EventBridge schedule, NOT removed{}
-    batch_patch = by_addr["aws_instance.sunday_billing_batch"]
-    assert batch_patch.action_type == ActionType.SCHEDULE_STOP
-    assert batch_patch.risk_level == RiskLevel.LOW
-    assert 'AutoSchedule = "nervstack-sunday-batch"' in batch_patch.proposed_hcl
-    assert "aws_cloudwatch_event_rule" in batch_patch.proposed_hcl
-    assert "removed {" not in batch_patch.proposed_hcl
-
-    # Zombie EC2 instances get Terraform 1.7+ removed{} blocks
-    zombie_patch = by_addr["aws_instance.zombie_etl_1"]
-    assert zombie_patch.action_type == ActionType.TERMINATE
-    assert "from = aws_instance.zombie_etl_1" in zombie_patch.proposed_hcl
-    assert "destroy = true" in zombie_patch.proposed_hcl
-    assert "Safe to terminate" not in zombie_patch.proposed_hcl
-    assert "cannot restore deleted resources" in " ".join(zombie_patch.rollback_steps)
-
-    # Idle RDS gets HIGH blast-radius risk rating
-    rds_patch = by_addr["aws_db_instance.idle_reporting_db"]
-    assert rds_patch.action_type == ActionType.DELETE
-    assert rds_patch.risk_level == RiskLevel.HIGH
-
-    # Full patched file parses cleanly in python-hcl2
-    parsed_after = hcl2.loads(rendered["sample_infra/main.tf"])
-    assert "resource" in parsed_after
 
 
 def test_terraform_patcher_rightsize_and_s3_lifecycle(tmp_path: Path) -> None:
-    """Verify proposed tier rightsizing and S3 incomplete multipart lifecycle injection."""
+    """Caller-supplied actions cannot authorize rightsizing or bucket-wide changes."""
     tf_dir = tmp_path / "infra"
     tf_dir.mkdir()
     tf_file = tf_dir / "workloads.tf"
@@ -156,22 +126,62 @@ resource "aws_s3_bucket" "data_lake" {
     original = tf_file.read_bytes()
     engine = TerraformPatchEngine(tf_dir)
     patches = engine.generate_patches(findings, verdicts)
-    assert len(patches) == 2
+    assert patches == []
+    assert tf_file.read_bytes() == original
+
+
+def test_valid_gp3_preview_and_source_integrity(
+    tmp_path: Path, gp2_volume: ResourceFinding
+) -> None:
+    from nervstack.cli import _write_pr_bundle
+    from nervstack.schemas import ScanReport
+    from nervstack.storage.lakehouse import FinOpsLakehouse
+
+    tf_dir = tmp_path / "infra"
+    tf_dir.mkdir()
+    tf_file = tf_dir / "main.tf"
+    tf_file.write_text(
+        'resource "aws_ebs_volume" "data" {\n'
+        '  availability_zone = "us-east-1a"\n'
+        "  size = 100\n"
+        '  type = "gp2"\n'
+        '  tags = { Name = "app-data-gp2" }\n'
+        "}\n"
+    )
+    original = tf_file.read_bytes()
+    engine = TerraformPatchEngine(tf_dir)
+    findings, verdicts = WorkloadDetector().analyze_findings([gp2_volume], {})
+    patches = engine.generate_patches(findings, verdicts)
+    assert len(patches) == 1
+    assert patches[0].monthly_savings_usd == 1.88
     _check_recovery_guidance(patches)
-
     rendered = engine.preview_patched_files(patches)
-    patched_hcl = rendered["infra/workloads.tf"]
-    assert 'instance_type = "m5.xlarge"' in patched_hcl
-    assert "aws_s3_bucket_lifecycle_configuration" in patched_hcl
-    assert "days_after_initiation = 7" in patched_hcl
-    hcl2.loads(patched_hcl)
+    assert "throughput = 128" in rendered["infra/main.tf"]
+    assert "resource" in hcl2.loads(rendered["infra/main.tf"])
+    report = ScanReport(
+        scan_id="data-review", findings=findings, verdicts=verdicts, patches=patches
+    )
+    assert report.total_potential_savings_usd == 1.88
+    with FinOpsLakehouse(Settings(data_dir=tmp_path / "lake")) as lake:
+        lake.ingest_report(report)
+        assert lake.get_patches_for_scan()[0]["proposed_hcl"] == patches[0].proposed_hcl
+        assert lake.get_scan_trend()[0]["total_potential_savings_usd"] == 1.88
+    _write_pr_bundle(tmp_path / "bundle", report, patches, rendered)
+    assert '+  type = "gp3"' in (tmp_path / "bundle/remediation.patch").read_text()
+    for change in ({"proposed_hcl": "private_field = {"}, {"action_type": ActionType.DELETE}):
+        invalid = patches[0].model_copy(update=change)
+        with pytest.raises(TerraformPreviewError) as error:
+            engine.preview_patched_files([invalid])
+        assert "private_field" not in str(error.value)
     assert tf_file.read_bytes() == original
-
-    invalid = patches[0].model_copy(update={"proposed_hcl": "private_field = {"})
+    tf_file.write_bytes(original + b"private_field = {")
     with pytest.raises(TerraformPreviewError, match="HCL syntax") as error:
-        engine.preview_patched_files([invalid, patches[1]])
+        engine.preview_patched_files(patches)
     assert "private_field" not in str(error.value)
-    assert tf_file.read_bytes() == original
+    tf_file.write_bytes(original.replace(b"size = 100", b"size = 200"))
+    assert engine.generate_patches(findings, verdicts) == []
+    with pytest.raises(TerraformPreviewError, match="changed"):
+        engine.preview_patched_files(patches)
 
 
 def test_demo_is_not_part_of_an_enclosing_workspace() -> None:

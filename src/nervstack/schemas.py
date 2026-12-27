@@ -68,6 +68,16 @@ class ActionType(StrEnum):
     NO_ACTION = "no_action"
 
 
+class EvidenceStatus(StrEnum):
+    """Eligibility of an observation for a review proposal."""
+
+    UNVERIFIED = "unverified"
+    INSUFFICIENT = "insufficient"
+    PROTECTED = "protected"
+    OBSERVED = "observed"
+    ELIGIBLE = "eligible"
+
+
 class RiskLevel(StrEnum):
     """Blast-radius risk rating for a proposed Terraform change."""
 
@@ -116,6 +126,11 @@ class MetricSeries(StrictSchema):
     metric_name: str = Field(min_length=1)
     unit: str = "Percent"
     period_seconds: int = Field(default=3600, ge=60)
+    region: str | None = None
+    requested_start: UTCDatetime | None = None
+    requested_end: UTCDatetime | None = None
+    collection_complete: bool = False
+    collection_issue: str | None = None
     timestamps: list[UTCDatetime] = Field(default_factory=list)
     values: list[float] = Field(default_factory=list)
 
@@ -141,6 +156,7 @@ class MLVerdict(StrictSchema):
     burst_ratio_p99_mean: float = Field(default=1.0, ge=0.0)
     idle_streak_hours: int = Field(default=0, ge=0)
     rationale: str = Field(min_length=1)
+    evidence_status: EvidenceStatus = EvidenceStatus.UNVERIFIED
 
     @model_validator(mode="after")
     def _protect_periodic_batch(self) -> MLVerdict:
@@ -206,5 +222,16 @@ class ScanReport(StrictSchema):
     @computed_field
     @property
     def total_potential_savings_usd(self) -> float:
-        """Sum of estimated monthly savings across all findings."""
-        return round(sum(f.estimated_monthly_savings_usd for f in self.findings), 2)
+        """Exclude stale estimates on unsupported or unverified actions."""
+        from nervstack.policy import actionable_savings
+
+        verdicts = {v.resource_id: v for v in self.verdicts}
+        return round(
+            sum(
+                f.estimated_monthly_savings_usd
+                for f in self.findings
+                if actionable_savings(f, verdicts.get(f.resource_id))
+                == f.estimated_monthly_savings_usd
+            ),
+            2,
+        )

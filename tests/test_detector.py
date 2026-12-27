@@ -6,7 +6,6 @@ import asyncio
 from datetime import timedelta
 
 import numpy as np
-import pytest
 
 from nervstack.config import Settings
 from nervstack.demo.seed_moto import synthetic_aws
@@ -30,16 +29,21 @@ def _build_series(
     values: list[float],
     metric_name: str = "CPUUtilization",
     unit: str = "Percent",
+    region: str = "us-east-1",
 ) -> MetricSeries:
     """Create a chronologically aligned hourly MetricSeries ending now."""
     end = utc_now().replace(minute=0, second=0, microsecond=0)
-    start = end - timedelta(hours=len(values) - 1)
+    start = end - timedelta(hours=len(values))
     timestamps = [start + timedelta(hours=i) for i in range(len(values))]
     return MetricSeries(
         resource_id=resource_id,
         metric_name=metric_name,
         unit=unit,
         period_seconds=3600,
+        requested_start=start,
+        requested_end=end,
+        collection_complete=True,
+        region=region,
         timestamps=timestamps,
         values=values,
     )
@@ -73,17 +77,17 @@ def test_detector_end_to_end_moto_separates_zombies_from_sunday_batch() -> None:
     # Periodic batch worker must NEVER be marked for termination
     batch_verdict = verdicts[seeded.batch_instance_id]  # type: ignore[attr-defined]
     assert batch_verdict.workload_pattern == WorkloadPattern.PERIODIC_BATCH
-    assert batch_verdict.recommended_action == ActionType.SCHEDULE_STOP
+    assert batch_verdict.recommended_action == ActionType.NO_ACTION
     assert batch_verdict.weekly_autocorr >= 0.90
 
-    # True zombies must be marked for termination
+    # Low CPU alone cannot authorize termination
     for zombie_id in seeded.zombie_instance_ids:  # type: ignore[attr-defined]
         z_verdict = verdicts[zombie_id]
         assert z_verdict.workload_pattern == WorkloadPattern.ZOMBIE
-        assert z_verdict.recommended_action == ActionType.TERMINATE
+        assert z_verdict.recommended_action == ActionType.NO_ACTION
 
     total_savings = round(sum(f.estimated_monthly_savings_usd for f in updated), 2)
-    assert total_savings == pytest.approx(1229.96, abs=0.05)
+    assert total_savings == 0.0
 
 
 def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
@@ -91,7 +95,7 @@ def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
     detector = WorkloadDetector()
     rng = np.random.default_rng(7)
 
-    # 1. Over-provisioned EC2: steady ~12% CPU (p95 < 25%) -> RIGHTSIZE (50% savings)
+    # 1. Over-provisioned EC2: steady ~12% CPU (p95 < 25%) is observational
     overprov_finding = ResourceFinding(
         resource_id="i-overprov-01",
         resource_type=ResourceType.EC2_INSTANCE,
@@ -115,7 +119,7 @@ def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
     healthy_vals = np.clip(rng.normal(loc=55.0, scale=12.0, size=336), 20.0, 92.0).tolist()
     healthy_series = _build_series("i-healthy-01", healthy_vals)
 
-    # 3. Young 72-hour instance (tests daily seasonal_periods=24 adaptive fallback)
+    # 3. Young 72-hour instance cannot meet the minimum
     young_finding = ResourceFinding(
         resource_id="i-young-01",
         resource_type=ResourceType.EC2_INSTANCE,
@@ -124,7 +128,7 @@ def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
         estimated_monthly_savings_usd=0.0,
     )
     young_vals = [0.4] * 72
-    young_series = _build_series("i-young-01", young_vals)
+    young_series = _build_series("i-young-01", young_vals, region=young_finding.region)
 
     # 4. Missing telemetry -> UNKNOWN / NO_ACTION
     missing_finding = ResourceFinding(
@@ -148,15 +152,15 @@ def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
     by_id_finding = {f.resource_id: f for f in updated}
 
     assert by_id_verdict["i-overprov-01"].workload_pattern == WorkloadPattern.OVER_PROVISIONED
-    assert by_id_verdict["i-overprov-01"].recommended_action == ActionType.RIGHTSIZE
-    assert by_id_finding["i-overprov-01"].estimated_monthly_savings_usd == 100.0
+    assert by_id_verdict["i-overprov-01"].recommended_action == ActionType.NO_ACTION
+    assert by_id_finding["i-overprov-01"].estimated_monthly_savings_usd == 0.0
 
     assert by_id_verdict["i-healthy-01"].workload_pattern == WorkloadPattern.HEALTHY
     assert by_id_verdict["i-healthy-01"].recommended_action == ActionType.NO_ACTION
     assert by_id_finding["i-healthy-01"].estimated_monthly_savings_usd == 0.0
 
-    assert by_id_verdict["i-young-01"].workload_pattern == WorkloadPattern.ZOMBIE
-    assert by_id_verdict["i-young-01"].recommended_action == ActionType.TERMINATE
+    assert by_id_verdict["i-young-01"].workload_pattern == WorkloadPattern.UNKNOWN
+    assert by_id_verdict["i-young-01"].recommended_action == ActionType.NO_ACTION
 
     assert by_id_verdict["i-missing-01"].workload_pattern == WorkloadPattern.UNKNOWN
     assert by_id_verdict["i-missing-01"].recommended_action == ActionType.NO_ACTION

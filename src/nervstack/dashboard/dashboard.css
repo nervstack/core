@@ -78,3 +78,5 @@ button:disabled { opacity: 0.55; cursor: default; }
 #kpi-scan-id { font-size: 1.05rem; margin-top: 10px; overflow-wrap: anywhere; }
 .card { min-width: 0; overflow-x: auto; }
 td, .patch-item { overflow-wrap: anywhere; }
+td.evidence { color: #b6c6dc; font-size: 0.82rem; padding-bottom: 16px; }
+.evidence strong { color: var(--accent); }

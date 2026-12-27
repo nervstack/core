@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nervstack.config import Settings, get_settings
+from nervstack.iac.terraform_patcher import TerraformPatchEngine
 from nervstack.paths import (
     PathError,
     atomic_file,
@@ -24,7 +25,8 @@ from nervstack.paths import (
     separate,
     writable,
 )
-from nervstack.schemas import MetricSeries, ScanReport
+from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
+from nervstack.schemas import MetricSeries, ScanReport, utc_now
 
 _SAFE_SCAN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
@@ -81,6 +83,7 @@ VERDICTS_ARROW_SCHEMA = pa.schema(
         pa.field("burst_ratio_p99_mean", pa.float64(), nullable=False),
         pa.field("idle_streak_hours", pa.int32(), nullable=False),
         pa.field("rationale", pa.string(), nullable=False),
+        pa.field("evidence_status", pa.string(), nullable=False),
     ]
 )
 
@@ -278,6 +281,34 @@ class FinOpsLakehouse:
             """
         )
 
+        # Old rows are retained for audit. Never promote a legacy action, amount or rationale.
+        self._conn.execute(
+            "ALTER TABLE verdicts ADD COLUMN IF NOT EXISTS evidence_status "
+            "VARCHAR DEFAULT 'unverified'"
+        )
+        self._conn.execute("""
+            CREATE OR REPLACE TEMP VIEW reviewed_findings AS
+            WITH joined AS (
+                SELECT f.*, v.workload_pattern, v.confidence_score,
+                    COALESCE(v.evidence_status, 'unverified') AS evidence_status,
+                    v.rationale, v.recommended_action,
+                    v.evidence_status = 'eligible' AND v.recommended_action = 'upgrade_gp3'
+                        AND f.resource_type = 'ebs_volume' AND f.state = 'in-use'
+                        AND v.workload_pattern = 'over_provisioned'
+                        AND f.estimated_monthly_savings_usd > 0 AS eligible
+                FROM findings f LEFT JOIN verdicts v USING (scan_id, resource_id)
+            )
+            SELECT * EXCLUDE (eligible) REPLACE (
+                CASE WHEN eligible THEN estimated_monthly_savings_usd ELSE 0 END
+                    AS estimated_monthly_savings_usd,
+                CASE WHEN eligible THEN recommended_action ELSE 'no_action' END
+                    AS recommended_action,
+                CASE WHEN evidence_status = 'unverified'
+                    THEN 'Historical or unverified evidence. Run a new scan for review.'
+                    ELSE rationale END AS rationale
+            ) FROM joined
+        """)
+
     def _upsert_arrow_table(self, target_table: str, arrow_table: pa.Table) -> int:
         """Register a PyArrow Table zero-copy in DuckDB and upsert into target_table."""
         if target_table not in {"scans", "findings", "metrics", "verdicts"}:
@@ -298,11 +329,17 @@ class FinOpsLakehouse:
         self,
         report: ScanReport,
         metrics_map: Mapping[str, MetricSeries] | None = None,
+        *,
+        policy: NervStackPolicy | None = None,
     ) -> dict[str, int]:
         """Atomically ingest a ScanReport and aligned telemetry series via PyArrow."""
         scan_id = _validate_scan_id(report.scan_id)
         scan_date = report.started_at.date().isoformat()
 
+        findings, verdicts, _ = enforce_policy_guardrails(
+            report.findings, report.verdicts, policy or NervStackPolicy()
+        )
+        amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in findings}
         scans_table = pa.Table.from_pylist(
             [
                 {
@@ -312,7 +349,7 @@ class FinOpsLakehouse:
                     "started_at": report.started_at,
                     "completed_at": report.completed_at,
                     "total_monthly_spend_usd": report.total_monthly_spend_usd,
-                    "total_potential_savings_usd": report.total_potential_savings_usd,
+                    "total_potential_savings_usd": round(sum(amounts.values()), 2),
                 }
             ],
             schema=SCANS_ARROW_SCHEMA,
@@ -335,7 +372,7 @@ class FinOpsLakehouse:
                 "metadata_json": json.dumps(f.metadata, default=str, sort_keys=True),
                 "discovered_at": f.discovered_at,
             }
-            for f in report.findings
+            for f in findings
         ]
         findings_table = pa.Table.from_pylist(findings_rows, schema=FINDINGS_ARROW_SCHEMA)
 
@@ -350,8 +387,9 @@ class FinOpsLakehouse:
                 "burst_ratio_p99_mean": v.burst_ratio_p99_mean,
                 "idle_streak_hours": v.idle_streak_hours,
                 "rationale": v.rationale,
+                "evidence_status": v.evidence_status.value,
             }
-            for v in report.verdicts
+            for v in verdicts
         ]
         verdicts_table = pa.Table.from_pylist(verdict_rows, schema=VERDICTS_ARROW_SCHEMA)
 
@@ -379,6 +417,12 @@ class FinOpsLakehouse:
             n_metrics = self._upsert_arrow_table("metrics", metrics_table)
             self._conn.execute("DELETE FROM terraform_patches WHERE scan_id = ?", [scan_id])
             for patch in report.patches:
+                if (
+                    not amounts.get(patch.finding_id)
+                    or patch.monthly_savings_usd != amounts[patch.finding_id]
+                    or not TerraformPatchEngine.is_gp3_preview(patch)
+                ):
+                    continue
                 self._conn.execute(
                     """
                     INSERT INTO terraform_patches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -427,7 +471,7 @@ class FinOpsLakehouse:
             outputs.append(
                 (
                     regular_file(writable(dest / "data_0.parquet")),
-                    "SELECT * EXCLUDE (scan_date, region) FROM findings "
+                    "SELECT * EXCLUDE (scan_date, region) FROM reviewed_findings "
                     "WHERE scan_id = ? AND scan_date = ? AND region = ?",
                     [scan_id, day, region],
                 )
@@ -475,7 +519,7 @@ class FinOpsLakehouse:
                 COUNT(*) AS resource_count,
                 ROUND(SUM(monthly_cost_usd), 2) AS monthly_spend_usd,
                 ROUND(SUM(estimated_monthly_savings_usd), 2) AS potential_savings_usd
-            FROM findings
+            FROM reviewed_findings
             WHERE scan_id = ?
             GROUP BY cloud_provider, resource_type
             ORDER BY potential_savings_usd DESC, monthly_spend_usd DESC
@@ -515,12 +559,10 @@ class FinOpsLakehouse:
                 f.instance_type_or_tier,
                 f.monthly_cost_usd,
                 f.estimated_monthly_savings_usd,
-                COALESCE(v.workload_pattern, 'unclassified') AS workload_pattern,
-                COALESCE(v.recommended_action, 'pending') AS recommended_action,
-                COALESCE(v.confidence_score, 0.0) AS confidence_score
-            FROM findings f
-            LEFT JOIN verdicts v
-                ON f.scan_id = v.scan_id AND f.resource_id = v.resource_id
+                COALESCE(f.workload_pattern, 'unknown'),
+                f.recommended_action, COALESCE(f.confidence_score, 0.0),
+                f.evidence_status, f.rationale, f.state, f.metadata_json
+            FROM reviewed_findings f
             WHERE f.scan_id = ?
             ORDER BY f.estimated_monthly_savings_usd DESC, f.monthly_cost_usd DESC
             LIMIT ?
@@ -541,6 +583,14 @@ class FinOpsLakehouse:
                 "workload_pattern": str(row[8]),
                 "recommended_action": str(row[9]),
                 "confidence_score": float(row[10]),
+                "evidence_status": str(row[11]),
+                "rationale": str(row[12]),
+                "state": str(row[13]),
+                "metadata": {
+                    key: value
+                    for key, value in json.loads(row[14]).items()
+                    if key not in {"instance_tags", "is_orphaned"}
+                },
             }
             for row in rows
         ]
@@ -565,11 +615,19 @@ class FinOpsLakehouse:
                 account_mode,
                 started_at,
                 total_monthly_spend_usd,
-                total_potential_savings_usd
+                COALESCE(totals.savings, 0), COALESCE(totals.unverified, 0),
+                COALESCE(totals.protected, 0), COALESCE(totals.insufficient, 0)
             FROM (
                 SELECT * FROM scans WHERE (? IS NULL OR account_mode = ?)
                 ORDER BY started_at DESC LIMIT ?
             ) recent
+            LEFT JOIN (
+                SELECT scan_id, ROUND(SUM(estimated_monthly_savings_usd), 2) AS savings,
+                    COUNT(*) FILTER (WHERE evidence_status = 'unverified') AS unverified,
+                    COUNT(*) FILTER (WHERE evidence_status = 'protected') AS protected,
+                    COUNT(*) FILTER (WHERE evidence_status = 'insufficient') AS insufficient
+                FROM reviewed_findings GROUP BY scan_id
+            ) totals USING (scan_id)
             ORDER BY started_at ASC
             """,
             [account_mode, account_mode, limit],
@@ -582,6 +640,9 @@ class FinOpsLakehouse:
                 "started_at": row[2].isoformat() if hasattr(row[2], "isoformat") else str(row[2]),
                 "total_monthly_spend_usd": float(row[3]),
                 "total_potential_savings_usd": float(row[4]),
+                "unverified_count": int(row[5]),
+                "protected_count": int(row[6]),
+                "insufficient_count": int(row[7]),
             }
             for row in rows
         ]
@@ -593,8 +654,14 @@ class FinOpsLakehouse:
             return []
 
         cursor = self._conn.execute(
-            "SELECT * EXCLUDE (scan_id) FROM terraform_patches "
-            "WHERE scan_id = ? ORDER BY monthly_savings_usd DESC, resource_block ASC",
+            """
+            SELECT p.* EXCLUDE (scan_id) FROM terraform_patches p
+            JOIN reviewed_findings f ON f.scan_id = p.scan_id AND f.resource_id = p.finding_id
+            WHERE p.scan_id = ? AND f.recommended_action = 'upgrade_gp3'
+                AND p.action_type = f.recommended_action
+                AND p.monthly_savings_usd = f.estimated_monthly_savings_usd
+            ORDER BY p.monthly_savings_usd DESC, p.resource_block ASC
+            """,
             [target_id],
         )
         select_cols = [column[0] for column in cursor.description]
@@ -624,14 +691,31 @@ class FinOpsLakehouse:
         )
         row = self._conn.execute(
             "SELECT payload_json FROM metric_cache WHERE cache_key = ? "
+            "AND cached_at <= CURRENT_TIMESTAMP "
             "AND cached_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 minute')",
             [cache_key, ttl_minutes],
         ).fetchone()
-        return (
-            {k: MetricSeries.model_validate(v) for k, v in json.loads(str(row[0])).items()}
-            if row
-            else None
-        )
+        if not row:
+            return None
+        try:
+            payload = json.loads(row[0])
+            anchor = utc_now().replace(minute=0, second=0, microsecond=0)
+            if not isinstance(payload, dict) or not payload:
+                return None
+            result = {k: MetricSeries.model_validate(v) for k, v in payload.items()}
+            if any(
+                not v.region
+                or v.resource_id != k
+                or not v.collection_complete
+                or v.collection_issue
+                or not v.requested_start
+                or v.requested_end != anchor
+                for k, v in result.items()
+            ):
+                return None
+            return result
+        except (ValueError, TypeError, RecursionError):
+            return None
 
     def put_cached_metrics(self, cache_key: str, series_map: Mapping[str, MetricSeries]) -> None:
         """Persist serialized CloudWatch MetricSeries into DuckDB TTL cache."""
@@ -641,7 +725,9 @@ class FinOpsLakehouse:
             "cached_at TIMESTAMPTZ NOT NULL, "
             "payload_json VARCHAR NOT NULL)"
         )
-        encoded = json.dumps({k: v.model_dump(mode="json") for k, v in series_map.items()})
+        encoded = json.dumps(
+            {k: v.model_dump(mode="json", exclude_unset=True) for k, v in series_map.items()}
+        )
         self._conn.execute(
             "INSERT OR REPLACE INTO metric_cache VALUES (?, CURRENT_TIMESTAMP, ?)",
             [cache_key, encoded],
@@ -677,7 +763,12 @@ CREATE EXTERNAL TABLE IF NOT EXISTS {database_name}.findings (
     estimated_monthly_savings_usd DOUBLE,
     tags_json STRING,
     metadata_json STRING,
-    discovered_at TIMESTAMP
+    discovered_at TIMESTAMP,
+    workload_pattern STRING,
+    confidence_score DOUBLE,
+    evidence_status STRING,
+    rationale STRING,
+    recommended_action STRING
 )
 PARTITIONED BY (scan_date STRING, region STRING)
 STORED AS PARQUET

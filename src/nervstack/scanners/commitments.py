@@ -9,11 +9,11 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 
 from nervstack.scanners.base import create_boto_client
-from nervstack.schemas import ActionType, MLVerdict, ResourceFinding, ResourceType, utc_now
+from nervstack.schemas import MLVerdict, ResourceFinding, utc_now
 
 
 class CommitmentAdvisor:
-    """Fuses Cost Explorer Savings Plans coverage with live zombie remediation."""
+    """Summarize commitment context without inferring compute savings."""
 
     def analyze(
         self,
@@ -24,25 +24,15 @@ class CommitmentAdvisor:
         primary_region: str = "us-east-1",
     ) -> dict[str, Any]:
         """Compute Savings Plans coverage and stranded-commitment guardrails."""
-        by_id = {v.resource_id: v for v in verdicts}
-        reclaimable_compute = sum(
-            f.estimated_monthly_savings_usd
-            for f in findings
-            if f.resource_type == ResourceType.EC2_INSTANCE
-            and by_id.get(f.resource_id) is not None
-            and by_id[f.resource_id].recommended_action
-            in {ActionType.TERMINATE, ActionType.RIGHTSIZE}
-        )
+        # CPU alone cannot substantiate compute savings or a change in commitments.
+        advisory = "No verified EC2 savings. Review usage and commitments separately."
         if demo_mode:
             return {
                 "source": "demo_fusion",
                 "savings_plans_coverage_pct": 64.2,
                 "coh_recommendations_count": 3,
-                "reclaimable_compute_before_sp_usd": round(reclaimable_compute, 2),
-                "advisory": (
-                    f"Terminate/rightsize ${reclaimable_compute:.2f}/mo of EC2 waste BEFORE "
-                    "purchasing 1-yr Compute Savings Plans to avoid stranded commitments."
-                ),
+                "reclaimable_compute_before_sp_usd": 0.0,
+                "advisory": advisory,
             }
 
         coverage_pct: float | None = None
@@ -74,9 +64,6 @@ class CommitmentAdvisor:
             "source": "aws_ce_coh",
             "savings_plans_coverage_pct": coverage_pct,
             "coh_recommendations_count": coh_count,
-            "reclaimable_compute_before_sp_usd": round(reclaimable_compute, 2),
-            "advisory": (
-                f"Reclaim ${reclaimable_compute:.2f}/mo of EC2 waste before "
-                "locking new Savings Plans."
-            ),
+            "reclaimable_compute_before_sp_usd": 0.0,
+            "advisory": advisory,
         }

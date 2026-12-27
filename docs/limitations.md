@@ -5,17 +5,20 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
 
 ## Evidence and recovery
 
-- **Missing data.** Empty EC2, RDS and NAT series initially yield unknown
-  and no action. A NAT endpoint rule can still replace no action. Idle
-  thresholds can shrink to the sample count, and adjacent samples may span
-  gaps. A short quiet interval can trigger termination or deletion. Check
-  timestamps, collection failures and full workload cycles. CR-006.
-- **Recovery resources.** Snapshot age or an unattached source volume can
-  lead to a delete recommendation. Neither establishes backup expiry.
-  Standby systems can look idle by design. Confirm ownership, dependencies,
-  retention and recovery options. Tags may be absent, and the default
-  protected-environment action list only blocks termination.
-  CR-006.
+- **Telemetry.** Any missing hour, failed collection or stale window defers
+  classification. Even complete CPU, connection or egress data cannot prove
+  removal eligibility, spare capacity, a stop window or S3 traffic. The
+  legacy `zombie` label describes low activity on one signal.
+- **Recovery.** All EBS snapshots are protected. Age and an available source
+  volume cannot establish retention expiry, backup ownership, AMI references,
+  recovery requirements or cross-account dependencies. Snapshot cost uses
+  volume size when available and can differ from incremental storage charges.
+  Known replicas, protected databases and standby resources remain protected.
+- **Inventory.** Missing attachment, association, target, endpoint, location
+  or lifecycle evidence stays unknown. Empty targets and unattached resources
+  cannot establish removal eligibility. Observed multipart bytes can be
+  partial. Bucket protection and scope for unrelated uploads are unverified,
+  so NervStack defers lifecycle changes. Tags can be missing or outdated.
 - **Model quality.** Synthetic regression cases exercise selected patterns.
   Accuracy and confidence calibration on representative labeled workloads
   remain unmeasured.
@@ -33,8 +36,8 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   does not establish account, region, state, module or instance identity.
   Indexing can skip malformed files. Cached proposals can become stale.
   HCL checks cover syntax only. Provider behavior, plan effects and recovery
-  feasibility remain unverified. Removal proposals can specify `destroy = true`.
-  `rollback_steps` offers review guidance. Reverting text cannot restore
+  feasibility remain unverified. The only current proposal is a limited
+  gp3 review. `rollback_steps` offers guidance. Reverting text cannot restore
   deleted resources. Never deploy a generated bundle.
 - **Local files.** Keep read-only workspaces, private data and exports separate.
   Links, redirects and non-regular targets are rejected. Use operator-owned

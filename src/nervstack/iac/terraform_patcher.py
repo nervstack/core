@@ -6,6 +6,7 @@ import difflib
 import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,12 @@ from lark.exceptions import UnexpectedInput
 
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.paths import PathError, directory, read_text, regular_file
+from nervstack.policy import (
+    NervStackPolicy,
+    actionable_savings,
+    enforce_policy_guardrails,
+    gp3_throughput,
+)
 from nervstack.schemas import (
     ActionType,
     MLVerdict,
@@ -24,40 +31,6 @@ from nervstack.schemas import (
     RiskLevel,
     TerraformPatch,
 )
-
-_RESOURCE_TYPE_TO_TF: dict[ResourceType, tuple[str, ...]] = {
-    ResourceType.EC2_INSTANCE: ("aws_instance",),
-    ResourceType.EBS_VOLUME: ("aws_ebs_volume",),
-    ResourceType.EBS_SNAPSHOT: ("aws_ebs_snapshot",),
-    ResourceType.ELASTIC_IP: ("aws_eip",),
-    ResourceType.RDS_INSTANCE: ("aws_db_instance",),
-    ResourceType.NAT_GATEWAY: ("aws_nat_gateway",),
-    ResourceType.LOAD_BALANCER: ("aws_lb", "aws_alb"),
-    ResourceType.S3_BUCKET: ("aws_s3_bucket",),
-}
-
-_INSTANCE_DOWNSIZE_MAP: dict[str, str] = {
-    "m5.4xlarge": "m5.2xlarge",
-    "m5.2xlarge": "m5.xlarge",
-    "m5.xlarge": "m5.large",
-    "m5.large": "t3.medium",
-    "c5.4xlarge": "c5.2xlarge",
-    "c5.2xlarge": "c5.xlarge",
-    "c5.xlarge": "c5.large",
-    "c6i.2xlarge": "c6i.xlarge",
-    "c6i.xlarge": "c6i.large",
-    "r5.2xlarge": "r5.xlarge",
-    "r5.xlarge": "r5.large",
-    "t3.xlarge": "t3.large",
-    "t3.large": "t3.medium",
-    "t3.medium": "t3.small",
-    "db.r5.2xlarge": "db.r5.xlarge",
-    "db.r5.xlarge": "db.r5.large",
-    "db.m5.2xlarge": "db.m5.xlarge",
-    "db.m5.xlarge": "db.m5.large",
-    "db.t3.large": "db.t3.medium",
-    "db.t3.medium": "db.t3.small",
-}
 
 _HEADER_RE = re.compile(
     r'^\s*resource\s+"(?P<tf_type>[A-Za-z0-9_-]+)"\s+"(?P<tf_name>[A-Za-z0-9_-]+)"\s*\{'
@@ -114,9 +87,9 @@ def _read_source(path: Path) -> str:
         ) from exc
 
 
-def _check_syntax(source: str) -> None:
+def _check_syntax(source: str) -> dict[str, Any]:
     try:
-        hcl2.loads(source)
+        return hcl2.loads(source)
     except Exception as exc:
         # Parser exceptions can include source lines and literals.
         raise TerraformPreviewError(
@@ -213,6 +186,7 @@ class TerraformPatchEngine:
         verdicts: Sequence[MLVerdict],
         *,
         blocks: list[IndexedTerraformBlock] | None = None,
+        policy: NervStackPolicy | None = None,
     ) -> list[TerraformPatch]:
         """Generate Terraform proposals for actionable verdicts matching .tf blocks."""
         if blocks is None:
@@ -220,22 +194,27 @@ class TerraformPatchEngine:
         if not blocks:
             return []
 
+        findings, verdicts, _ = enforce_policy_guardrails(
+            list(findings), list(verdicts), policy or NervStackPolicy.load()
+        )
         verdict_by_id = {v.resource_id: v for v in verdicts}
-        claimed_addresses: set[str] = set()
-        patches: list[TerraformPatch] = []
-
+        names = Counter(f.name for f in findings if f.resource_type == ResourceType.EBS_VOLUME)
+        patches = []
         for finding in findings:
             verdict = verdict_by_id.get(finding.resource_id)
-            if verdict is None or verdict.recommended_action == ActionType.NO_ACTION:
+            if not actionable_savings(finding, verdict) or names[finding.name] != 1:
                 continue
-
-            matched = self._match_finding_to_block(finding, blocks, claimed_addresses)
-            if matched is None:
+            matches = [
+                b
+                for b in blocks
+                if b.tf_type == "aws_ebs_volume"
+                and _unquote(self._extract_tags_dict(b.attributes.get("tags")).get("Name", ""))
+                == finding.name
+            ]
+            if len(matches) != 1:
                 continue
-
-            patch = self._build_verified_patch(finding, verdict, matched)
+            patch = self._build_verified_patch(finding, verdict, matches[0])
             if patch is not None:
-                claimed_addresses.add(matched.address)
                 patches.append(patch)
 
         return patches
@@ -244,6 +223,8 @@ class TerraformPatchEngine:
         """Render patches in memory and check each resulting file for HCL syntax."""
         by_file: dict[str, list[TerraformPatch]] = {}
         for patch in patches:
+            if not self.is_gp3_preview(patch):
+                raise TerraformPreviewError("Unsupported or inconsistent Terraform proposal.")
             by_file.setdefault(patch.target_file, []).append(patch)
 
         rendered: dict[str, str] = {}
@@ -258,6 +239,9 @@ class TerraformPatchEngine:
 
             # Apply bottom-up so earlier line spans remain valid
             for patch in sorted(file_patches, key=lambda p: p.start_line, reverse=True):
+                current = "".join(lines[patch.start_line - 1 : patch.end_line]).rstrip("\r\n")
+                if current != patch.original_hcl:
+                    raise TerraformPreviewError("Terraform source changed. Run a new scan.")
                 replacement = patch.proposed_hcl
                 if not replacement.endswith("\n"):
                     replacement += "\n"
@@ -289,34 +273,61 @@ class TerraformPatchEngine:
         except PathError as exc:
             raise FileNotFoundError("Invalid Terraform target.") from exc
 
-    def _match_finding_to_block(
-        self,
-        finding: ResourceFinding,
-        blocks: Sequence[IndexedTerraformBlock],
-        claimed: set[str],
-    ) -> IndexedTerraformBlock | None:
-        allowed_tf_types = _RESOURCE_TYPE_TO_TF.get(finding.resource_type, ())
-        candidates = [
-            b for b in blocks if b.tf_type in allowed_tf_types and b.address not in claimed
-        ]
-        if not candidates:
-            return None
+    @staticmethod
+    def _gp3_hcl(source: str, size: int) -> str | None:
+        # Only rewrite a single literal type assignment. Preserve the gp2 throughput
+        # ceiling instead of silently accepting a lower gp3 default.
+        updated, count = re.subn(
+            r'(?m)^([ \t]*)(type[ \t]*=[ \t]*)"gp2"[ \t]*$',
+            rf'\1\2"gp3"\n\1throughput = {gp3_throughput(size)}',
+            source,
+        )
+        return updated if count == 1 else None
 
-        # 1. Exact resource_id / identifier / bucket match
-        for block in candidates:
-            identifier = _unquote(block.attributes.get("identifier", ""))
-            bucket = _unquote(block.attributes.get("bucket", ""))
-            if finding.resource_id in {identifier, bucket}:
-                return block
+    @classmethod
+    def is_gp3_preview(cls, patch: TerraformPatch) -> bool:
+        """Reject legacy actions and substituted HCL at preview and export boundaries."""
+        if patch.action_type != ActionType.UPGRADE_GP3:
+            return False
+        spans = cls._extract_block_spans(patch.original_hcl)
+        if len(spans) != 1:
+            return False
+        kind, name, _, end, raw = spans[0]
+        if (
+            kind != "aws_ebs_volume"
+            or patch.resource_block != f"{kind}.{name}"
+            or raw != patch.original_hcl
+            or end != patch.end_line - patch.start_line + 1
+        ):
+            return False
+        attrs = cls._build_ast_lookup(_check_syntax(raw)).get((kind, name), {})
+        size = attrs.get("size")
+        if (
+            type(size) is not int
+            or not 1 <= size <= 1000
+            or _unquote(attrs.get("type")) != "gp2"
+            or {"count", "for_each", "iops", "throughput", "lifecycle"} & attrs.keys()
+            or patch.proposed_hcl != cls._gp3_hcl(raw, size)
+        ):
+            return False
+        after = cls._build_ast_lookup(_check_syntax(patch.proposed_hcl)).get((kind, name), {})
+        return (
+            _unquote(after.get("type")) == "gp3"
+            and after.get("throughput") == gp3_throughput(size)
+            and patch.unified_diff == cls._diff(raw, patch.proposed_hcl, patch.target_file)
+        )
 
-        # 2. Exact tags.Name match (handles dict or single-item list from python-hcl2)
-        if finding.name:
-            for block in candidates:
-                tags = self._extract_tags_dict(block.attributes.get("tags"))
-                if _unquote(tags.get("Name", "")) == finding.name:
-                    return block
-
-        return None
+    @staticmethod
+    def _diff(original: str, proposed: str, path: str) -> str:
+        return "\n".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                proposed.splitlines(keepends=True),
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+                lineterm="",
+            )
+        )
 
     def _build_verified_patch(
         self,
@@ -324,183 +335,43 @@ class TerraformPatchEngine:
         verdict: MLVerdict,
         block: IndexedTerraformBlock,
     ) -> TerraformPatch | None:
-        action = verdict.recommended_action
-        proposed_hcl: str | None = None
-        risk = RiskLevel.LOW
-        rollback_steps: list[str] = []
-
-        if action in {ActionType.TERMINATE, ActionType.DELETE, ActionType.RELEASE}:
-            proposed_hcl = self._render_removed_block(block, verdict)
-            risk = (
-                RiskLevel.HIGH
-                if finding.resource_type == ResourceType.RDS_INSTANCE
-                else RiskLevel.MEDIUM
-            )
-            rollback_steps = [
-                "Review dependencies, retention rules and tested backups with the resource owner.",
-                "Recovery may be impossible. Reverting source cannot restore deleted resources.",
-            ]
-        elif action == ActionType.SCHEDULE_STOP:
-            proposed_hcl = self._render_schedule_stop_block(block, verdict)
-            risk = RiskLevel.LOW
-            rollback_steps = [
-                "Review prior schedules and workload availability with the service owner.",
-            ]
-        elif action == ActionType.RIGHTSIZE:
-            proposed_hcl = self._render_rightsize_block(block, finding)
-            risk = RiskLevel.MEDIUM
-            rollback_steps = [
-                "Review prior capacity, tier availability and downtime with the service owner.",
-            ]
-        elif action == ActionType.ABORT_MULTIPART:
-            proposed_hcl = self._render_s3_lifecycle_block(block)
-            risk = RiskLevel.LOW
-            rollback_steps = [
-                "Review prior lifecycle rules and whether interrupted uploads can be restarted.",
-            ]
-        elif action == ActionType.UPGRADE_GP3:
-            proposed_hcl = re.sub(r'(\btype\s*=\s*)"gp2"', r'\g<1>"gp3"', block.raw_hcl, count=1)
-            risk = RiskLevel.LOW
-            rollback_steps = [
-                "Review volume compatibility, performance requirements and backup availability.",
-            ]
-        elif action == ActionType.ADD_VPC_ENDPOINT:
-            vpc = f"{block.address}.vpc_id"
-            sub = _unquote(block.attributes.get("subnet_id", "")).strip("${}")
-            if sub.startswith("aws_subnet.") and sub.endswith(".id"):
-                vpc = sub[:-3] + ".vpc_id"
-            proposed_hcl = (
-                f"{block.raw_hcl}\n\n"
-                f'resource "aws_vpc_endpoint" "{block.tf_name}_s3_gateway" {{\n'
-                f"  vpc_id            = {vpc}\n"
-                f'  service_name      = "com.amazonaws.{finding.region}.s3"\n'
-                f'  vpc_endpoint_type = "Gateway"\n}}'
-            )
-            risk = RiskLevel.LOW
-            rollback_steps = [
-                "Review prior routes, endpoint policies and fallback connectivity with the owner.",
-            ]
-
-        if proposed_hcl is None or proposed_hcl.strip() == block.raw_hcl.strip():
+        amount = actionable_savings(finding, verdict)
+        attrs = block.attributes
+        tags = self._extract_tags_dict(attrs.get("tags"))
+        if (
+            not amount
+            or block.tf_type != "aws_ebs_volume"
+            or _unquote(attrs.get("type")) != "gp2"
+            or attrs.get("size") != finding.metadata["size_gb"]
+            or _unquote(attrs.get("availability_zone")) != finding.metadata["availability_zone"]
+            or any(_unquote(value) != finding.tags.get(key) for key, value in tags.items())
+            or {"count", "for_each", "iops", "throughput", "lifecycle"} & attrs.keys()
+        ):
             return None
-
-        # Validate standalone snippet + full file round-trip with python-hcl2
-        _check_syntax(proposed_hcl)
-
-        diff_lines = list(
-            difflib.unified_diff(
-                block.raw_hcl.splitlines(keepends=True),
-                proposed_hcl.splitlines(keepends=True),
-                fromfile=f"a/{block.relative_path}",
-                tofile=f"b/{block.relative_path}",
-                lineterm="",
-            )
-        )
-        unified_diff = "\n".join(diff_lines) if diff_lines else f"- {block.address}\n+ updated"
-
+        proposed_hcl = self._gp3_hcl(block.raw_hcl, attrs["size"])
+        if proposed_hcl is None:
+            return None
+        unified_diff = self._diff(block.raw_hcl, proposed_hcl, block.relative_path)
         patch = TerraformPatch(
             finding_id=finding.resource_id,
             target_file=block.relative_path,
             resource_block=block.address,
             start_line=block.start_line,
             end_line=block.end_line,
-            action_type=action,
+            action_type=ActionType.UPGRADE_GP3,
             original_hcl=block.raw_hcl,
             proposed_hcl=proposed_hcl,
             unified_diff=unified_diff,
-            monthly_savings_usd=finding.estimated_monthly_savings_usd,
-            risk_level=risk,
-            rollback_steps=rollback_steps,
+            monthly_savings_usd=amount,
+            risk_level=RiskLevel.MEDIUM,
+            rollback_steps=[
+                "Review identity, performance, dependencies and recovery with the owner."
+            ],
         )
 
         # Confirm the full .tf file still parses cleanly with this patch applied
         self.preview_patched_files([patch])
         return patch
-
-    @staticmethod
-    def _render_removed_block(block: IndexedTerraformBlock, verdict: MLVerdict) -> str:
-        return (
-            f"# NervStack ({verdict.workload_pattern.value}): {verdict.rationale}\n"
-            "removed {\n"
-            f"  from = {block.address}\n\n"
-            "  lifecycle {\n"
-            "    destroy = true\n"
-            "  }\n"
-            "}"
-        )
-
-    @staticmethod
-    def _render_schedule_stop_block(block: IndexedTerraformBlock, verdict: MLVerdict) -> str:
-        updated_block = block.raw_hcl
-        if "tags = {" in updated_block and "AutoSchedule" not in updated_block:
-            updated_block = updated_block.replace(
-                "tags = {",
-                'tags = {\n    AutoSchedule = "nervstack-sunday-batch"',
-                1,
-            )
-
-        provider_line = ""
-        if "provider" in block.attributes:
-            provider_val = _unquote(block.attributes["provider"]).strip("${}")
-            provider_line = f"  provider            = {provider_val}\n"
-
-        scheduler_hcl = (
-            f"\n\n# NervStack ({verdict.workload_pattern.value}): "
-            "non-destructive Sunday batch stop/start schedule\n"
-            f'resource "aws_cloudwatch_event_rule" "{block.tf_name}_stop" {{\n'
-            f"{provider_line}"
-            f'  name                = "{block.tf_name}-weekday-stop"\n'
-            f'  description         = "Stop {block.address} outside Sunday batch window"\n'
-            '  schedule_expression = "cron(0 8 ? * SUN *)"\n'
-            "}\n\n"
-            f'resource "aws_cloudwatch_event_rule" "{block.tf_name}_start" {{\n'
-            f"{provider_line}"
-            f'  name                = "{block.tf_name}-sunday-start"\n'
-            f'  description         = "Start {block.address} ahead of Sunday batch window"\n'
-            '  schedule_expression = "cron(30 1 ? * SUN *)"\n'
-            "}"
-        )
-        return updated_block + scheduler_hcl
-
-    @staticmethod
-    def _render_rightsize_block(
-        block: IndexedTerraformBlock,
-        finding: ResourceFinding,
-    ) -> str | None:
-        raw_tier = (
-            block.attributes.get("instance_type")
-            or block.attributes.get("instance_class")
-            or finding.instance_type_or_tier
-            or ""
-        )
-        current_tier = _unquote(raw_tier)
-        target_tier = _INSTANCE_DOWNSIZE_MAP.get(current_tier)
-        if not target_tier or target_tier == current_tier:
-            return None
-
-        updated = re.sub(
-            rf'(\b(?:instance_type|instance_class)\s*=\s*"){re.escape(current_tier)}(")',
-            rf"\g<1>{target_tier}\g<2>",
-            block.raw_hcl,
-            count=1,
-        )
-        return updated if updated != block.raw_hcl else None
-
-    @staticmethod
-    def _render_s3_lifecycle_block(block: IndexedTerraformBlock) -> str:
-        return (
-            f"{block.raw_hcl}\n\n"
-            f'resource "aws_s3_bucket_lifecycle_configuration" "{block.tf_name}_abort_mpu" {{\n'
-            f"  bucket = {block.address}.id\n\n"
-            "  rule {\n"
-            '    id     = "nervstack-abort-incomplete-multipart"\n'
-            '    status = "Enabled"\n\n'
-            "    abort_incomplete_multipart_upload {\n"
-            "      days_after_initiation = 7\n"
-            "    }\n"
-            "  }\n"
-            "}"
-        )
 
     @staticmethod
     def _extract_tags_dict(raw_tags: Any) -> dict[str, Any]:

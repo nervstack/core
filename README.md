@@ -8,10 +8,10 @@ signals and policy checks to explain recommendations, estimate monthly costs
 and preview Terraform changes. No hosted service is required.
 
 > **Development preview · Use synthetic data in an isolated environment.**
-> Short or missing histories can lead to unsafe conclusions. Findings never
-> authorize production changes. Generated Terraform can request destruction,
-> even when it parses successfully. Keep the authenticated API on loopback
-> in a private environment. Read the [limitations](docs/limitations.md).
+> Findings never authorize production changes. The detector requires complete
+> hourly telemetry for at least seven days. All EBS snapshots are protected.
+> Keep the authenticated API on loopback in a private environment.
+> Read the [limitations](docs/limitations.md).
 
 [Quick start](#quick-start) · [Architecture](#architecture) ·
 [Development](docs/development.md) · [Roadmap](docs/roadmap.md) ·
@@ -62,23 +62,25 @@ The report shows service totals, ranked findings and scan trends. Review
 `--tf-dir` to read a synthetic workspace and `--output-dir` to export a
 review bundle. NervStack never rewrites Terraform source or runs Terraform.
 The CLI no longer accepts `--apply`. API clients should use
-`POST /api/patches/preview` and omit the old `apply` field.
+`POST /api/patches/preview` and omit the old `apply` field. Cached API previews
+and exports expire 15 minutes after scan start. They recheck local policy
+and source only. Run a new scan to refresh AWS evidence.
 
 ### Example from the synthetic demo
 
-One two-region Moto run with 14 days of hourly signals returned **10 findings
-and 8 Terraform previews**. The synthetic `sunday-billing-aggregator` showed
-periodic activity and received a scheduling recommendation. The detector
-suggested termination for the simulated idle ETL workers.
+The default two-region demo returns **10 findings and 0 Terraform previews**.
+The production Sunday batch worker and two recovery snapshots are protected.
+Three available volumes lack evidence for removal. The remaining four
+workloads show low activity on a single metric. All ten retain their modeled
+costs and receive `no_action`.
 
 | Synthetic monthly estimate | USD |
 | --- | ---: |
 | Modeled spend | $1,260.99 |
-| Potential savings across findings | $1,229.96 |
-| Portion represented by Terraform previews | $1,179.96 |
+| Actionable estimated savings | $0.00 |
 
-The preview amount is part of the total. All figures are estimates from
-invented resources. No customer savings were measured.
+The bundle includes evidence and reasons in `PR_SUMMARY.md`, an empty JSON
+list and an empty diff. The demo measures no customer savings.
 
 ### Optional local dashboard
 
@@ -129,8 +131,9 @@ flowchart TD
   multipart uploads.
 - Hourly CPU, connection or traffic statistics inform workload rules for
   EC2, RDS and NAT respectively. Other findings use resource attributes.
-- A working-directory `.nervstack.yaml` overrides built-in policy defaults.
-  Rules can suppress recommendations before Terraform matching.
+- The only current proposal is a [limited gp2-to-gp3 review](docs/architecture.md#from-observations-to-recommendations).
+  A local `.nervstack.yaml` can further restrict proposals. Mandatory evidence
+  and recovery checks always apply.
 
 See [how a scan works](docs/architecture.md) for concurrency, pricing,
 classification and storage details.
@@ -145,8 +148,8 @@ synthetic resources. Demo scanners use the same guard. Run one scan at a time.
 
 Use independent least-privilege IAM. The [example policy](deploy/aws-readonly-audit-policy.json)
 is for review only. Offline tests do not establish live AWS behavior or
-the safety of proposed changes. The prototype lacks reliable telemetry
-coverage checks, dependency analysis, verified Terraform identity and
+the safety of proposed changes. The prototype lacks comprehensive
+dependency analysis, verified Terraform identity and
 measured savings. The [engineering roadmap](docs/roadmap.md) prioritizes
 foundation and security, then AWS intelligence and Kubernetes integration.
 

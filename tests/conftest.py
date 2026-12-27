@@ -1,0 +1,38 @@
+"""Offline inventory shared by evidence and proposal regressions."""
+
+import pytest
+
+from nervstack.schemas import ResourceFinding, ResourceType
+
+
+@pytest.fixture
+def gp2_volume() -> ResourceFinding:
+    return ResourceFinding(
+        resource_id="vol-data",
+        resource_type=ResourceType.EBS_VOLUME,
+        region="us-east-1",
+        name="app-data-gp2",
+        state="in-use",
+        monthly_cost_usd=10,
+        estimated_monthly_savings_usd=0,
+        tags={
+            "Name": "app-data-gp2",
+            "Owner": "test-team",
+            "Environment": "test",
+            "NervStackReview": "gp3",
+        },
+        metadata={
+            "volume_type": "gp2",
+            "size_gb": 100,
+            "iops": 300,
+            "inventory_complete": True,
+            "multi_attach": False,
+            "attachment_state": "attached",
+            "instance_id": "i-app",
+            "instance_tags": {"Owner": "test-team", "Environment": "test"},
+            "device": "/dev/sdf",
+            "root_device": "/dev/xvda",
+            "availability_zone": "us-east-1a",
+            "instance_zone": "us-east-1a",
+        },
+    )

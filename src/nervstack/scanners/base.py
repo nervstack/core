@@ -102,18 +102,27 @@ def paginate_sync(
     client: BaseClient,
     operation_name: str,
     result_key: str,
+    *,
+    require_complete: bool = False,
     **kwargs: Any,
 ) -> Iterator[dict[str, Any]]:
     """Yield every item across all pages of a boto3 list/describe API call."""
     if client.can_paginate(operation_name):
-        paginator = client.get_paginator(operation_name)
-        for page in paginator.paginate(**kwargs):
-            yield from page.get(result_key, [])
-        return
-
-    operation = getattr(client, operation_name)
-    response = operation(**kwargs)
-    yield from response.get(result_key, [])
+        pages = client.get_paginator(operation_name).paginate(**kwargs)
+    else:
+        pages = [getattr(client, operation_name)(**kwargs)]
+    incomplete = True
+    for page in pages:
+        items = page.get(result_key)
+        if require_complete:
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise ValueError("Missing or malformed inventory list.")
+            incomplete = any(
+                page.get(k) for k in ("NextMarker", "NextToken", "ContinuationToken", "IsTruncated")
+            )
+        yield from items or []
+    if require_complete and incomplete:
+        raise ValueError("Inventory pagination ended prematurely.")
 
 
 def _fallback_hourly_rate(resource_type: ResourceType, tier: str) -> float:

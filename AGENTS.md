@@ -35,8 +35,11 @@ explain potential waste and propose reviewable Terraform changes.
   Generate proposals only. Never modify infrastructure, rewrite Terraform
   source, execute Terraform or include executable recovery commands.
   Keep HCL syntax checks in memory. Customers control review and validation.
-- Missing telemetry never proves inactivity. Never claim an optimization is safe
-  without sufficient evidence.
+- Require all closed UTC hours in the requested window and at least seven days
+  before behavioral classification. A single metric cannot authorize a change.
+  Protect all EBS snapshots, replicas, standby and recovery resources. Treat
+  failed lookups as unknown. Recheck eligibility at the proposal boundary and
+  keep blocked findings at zero actionable savings.
 - Never put credentials, private Terraform state or customer infrastructure data in
   source control or public reports. Keep the API on loopback.
   Use `nervstack serve` with an ephemeral `NERVSTACK_API_TOKEN`. Keep paths

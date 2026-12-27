@@ -12,7 +12,7 @@ See the [preview limitations](limitations.md) before reviewing changes.
 | CR-003 | Read-only AWS enforcement and concurrency | Complete |
 | CR-004 | Remove unsafe modification paths | Complete |
 | CR-005 | Local API and filesystem security | Complete |
-| CR-006 | Data sufficiency and snapshot protection | **Next** |
+| CR-006 | Data sufficiency and snapshot protection | Complete |
 | CR-007 | Release CI and distribution | Planned |
 
 CR-003 covers [application enforcement and scan lifecycles](architecture.md#read-only-aws-execution)

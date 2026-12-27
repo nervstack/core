@@ -36,7 +36,7 @@ jobs:
           cd "$(mktemp -d)"
           nervstack --help
           nervstack scan --demo --output-dir bundle
-          python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
+          python -c 'import json; assert json.load(open("bundle/patches.json")) == []'
           python -c 'from nervstack.api.server import dashboard, script, stylesheet; assert b"/dashboard.js" in dashboard().body and b"runScan(" in script().body and stylesheet().body'
 
   container:

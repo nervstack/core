@@ -6,19 +6,24 @@ import math
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 import numpy as np
 from sklearn.ensemble import IsolationForest
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
+from nervstack.policy import actionable_savings, gp3_savings, protection_reason
+from nervstack.scanners.cloudwatch import telemetry_issue
 from nervstack.schemas import (
     ActionType,
+    EvidenceStatus,
     MetricSeries,
     MLVerdict,
     ResourceFinding,
     ResourceType,
     WorkloadPattern,
+    utc_now,
 )
 
 HOURS_PER_DAY = 24
@@ -33,11 +38,6 @@ EC2_BATCH_SPIKE_P95_MIN = 20.0
 EC2_BATCH_BURST_RATIO_MIN = 8.0
 EC2_OVERPROV_P95_MAX = 25.0
 PERIODIC_AUTOCORR_MIN = 0.45
-
-# Savings capture ratios by remediation action
-FULL_SAVINGS_RATIO = 1.0
-SCHEDULE_STOP_SAVINGS_RATIO = 0.75
-RIGHTSIZE_SAVINGS_RATIO = 0.50
 
 
 @dataclass(frozen=True)
@@ -67,101 +67,97 @@ class WorkloadDetector:
         self,
         findings: Sequence[ResourceFinding],
         metrics_map: Mapping[str, MetricSeries],
+        *,
+        observation_time: datetime | None = None,
+        lookback_days: int | None = None,
     ) -> tuple[list[ResourceFinding], list[MLVerdict]]:
-        """Classify all findings, update estimated savings, and return aligned verdicts."""
-        updated_findings: list[ResourceFinding] = []
-        verdicts: list[MLVerdict] = []
-
+        """Classify observations separately from eligibility for an action."""
+        anchor = observation_time or utc_now()
+        updated = []
+        verdicts = []
         for finding in findings:
+            verdict = self.classify_resource(
+                finding,
+                metrics_map.get(finding.resource_id),
+                observation_time=anchor,
+                lookback_days=lookback_days,
+            )
+            verdicts.append(verdict)
+            metadata = finding.metadata.copy()
             series = metrics_map.get(finding.resource_id)
-            verdict = self.classify_resource(finding, series)
-            if (
-                finding.resource_type == ResourceType.NAT_GATEWAY
-                and verdict.recommended_action == ActionType.NO_ACTION
-                and finding.metadata.get("vpc_id")
-                and finding.metadata.get("has_s3_gateway_endpoint") is False
-            ):
-                verdict = verdict.model_copy(
+            if series is not None:
+                metadata["telemetry"] = series.model_dump(
+                    mode="json", exclude={"timestamps", "values"}
+                ) | {"sample_count": len(series.timestamps)}
+            updated.append(
+                finding.model_copy(
                     update={
-                        "workload_pattern": WorkloadPattern.OVER_PROVISIONED,
-                        "recommended_action": ActionType.ADD_VPC_ENDPOINT,
-                        "confidence_score": 0.92,
-                        "rationale": (
-                            "Active NAT Gateway lacks a free S3 VPC Gateway Endpoint "
-                            "($0.045/GB egress tax)."
-                        ),
+                        "estimated_monthly_savings_usd": actionable_savings(finding, verdict),
+                        "metadata": metadata,
                     }
                 )
-            verdicts.append(verdict)
-
-            savings = self._compute_savings(finding, verdict)
-            updated_findings.append(
-                finding.model_copy(update={"estimated_monthly_savings_usd": savings})
             )
-
-        return updated_findings, verdicts
+        return updated, verdicts
 
     def classify_resource(
         self,
         finding: ResourceFinding,
         series: MetricSeries | None,
+        *,
+        observation_time: datetime | None = None,
+        lookback_days: int | None = None,
     ) -> MLVerdict:
-        """Produce a safety-guarded MLVerdict for a single ResourceFinding."""
-        if (
-            finding.resource_type == ResourceType.EBS_VOLUME
-            and finding.state == "in-use"
-            and finding.metadata.get("volume_type") == "gp2"
-        ):
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.OVER_PROVISIONED,
-                recommended_action=ActionType.UPGRADE_GP3,
-                confidence_score=0.97,
-                rationale=(
-                    "Attached EBS gp2 volume pays AWS 20% legacy storage markup. "
-                    "Migrate live to gp3 with zero downtime."
-                ),
-            )
-
-        if finding.resource_type in {
-            ResourceType.EBS_VOLUME,
-            ResourceType.EBS_SNAPSHOT,
-            ResourceType.ELASTIC_IP,
-            ResourceType.LOAD_BALANCER,
-            ResourceType.S3_BUCKET,
+        """Check collection integrity before running hourly statistical models."""
+        kind = finding.resource_type
+        protection = protection_reason(finding)
+        if kind not in {
+            ResourceType.EC2_INSTANCE,
+            ResourceType.RDS_INSTANCE,
+            ResourceType.NAT_GATEWAY,
         }:
+            if protection:
+                return self._defer(finding, protection, EvidenceStatus.PROTECTED)
             return self._classify_structural_resource(finding)
 
-        if series is None or len(series.values) == 0:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.UNKNOWN,
-                recommended_action=ActionType.NO_ACTION,
-                confidence_score=0.35,
-                rationale=(
-                    "Insufficient CloudWatch telemetry points available; "
-                    "deferring remediation until metric history accumulates."
-                ),
+        issue = telemetry_issue(finding, series, observation_time or utc_now(), lookback_days)
+        if issue or series is None:
+            verdict = self._defer(finding, issue or "Missing telemetry.")
+        elif kind == ResourceType.EC2_INSTANCE:
+            verdict = self._classify_ec2(
+                finding, self.extract_features(series.values, EC2_ZOMBIE_MEAN_MAX)
             )
+        elif kind == ResourceType.RDS_INSTANCE:
+            verdict = self._classify_rds(finding, self.extract_features(series.values, 0.05))
+        else:
+            verdict = self._classify_nat_gateway(finding, self.extract_features(series.values, 1.0))
+        if kind == ResourceType.NAT_GATEWAY:
+            endpoint = finding.metadata.get("has_s3_gateway_endpoint")
+            verdict.rationale += (
+                " S3 gateway endpoint status unknown."
+                if endpoint is None
+                else " S3 gateway endpoint observed."
+                if endpoint
+                else " No S3 gateway endpoint observed."
+            )
+            verdict.rationale += " Egress alone cannot establish S3 traffic or route requirements."
+        if protection:
+            verdict.evidence_status = EvidenceStatus.PROTECTED
+            verdict.rationale += " " + protection
+        return verdict
 
-        if finding.resource_type == ResourceType.EC2_INSTANCE:
-            features = self.extract_features(series.values, idle_threshold=EC2_ZOMBIE_MEAN_MAX)
-            return self._classify_ec2(finding, features)
-
-        if finding.resource_type == ResourceType.RDS_INSTANCE:
-            features = self.extract_features(series.values, idle_threshold=0.05)
-            return self._classify_rds(finding, features)
-
-        if finding.resource_type == ResourceType.NAT_GATEWAY:
-            features = self.extract_features(series.values, idle_threshold=1.0)
-            return self._classify_nat_gateway(finding, features)
-
+    @staticmethod
+    def _defer(
+        finding: ResourceFinding,
+        reason: str,
+        status: EvidenceStatus = EvidenceStatus.INSUFFICIENT,
+    ) -> MLVerdict:
         return MLVerdict(
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.UNKNOWN,
             recommended_action=ActionType.NO_ACTION,
-            confidence_score=0.4,
-            rationale="Unsupported resource type for automated behavioral classification.",
+            confidence_score=0.0,
+            rationale=reason,
+            evidence_status=status,
         )
 
     def extract_features(
@@ -217,7 +213,7 @@ class WorkloadDetector:
             or feat.forecast_peak_7d >= EC2_BATCH_SPIKE_P95_MIN
         )
 
-        # 1. Periodic Batch Guardrail: long idle windows + recurring spikes -> SCHEDULE_STOP only
+        # 1. Periodic Batch Guardrail: long idle windows + recurring spikes
         if feat.idle_streak_hours >= EC2_BATCH_IDLE_STREAK_MIN and (
             has_weekly_seasonality or has_batch_spikes
         ):
@@ -228,7 +224,8 @@ class WorkloadDetector:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.PERIODIC_BATCH,
-                recommended_action=ActionType.SCHEDULE_STOP,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=confidence,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
@@ -237,16 +234,16 @@ class WorkloadDetector:
                     f"Periodic batch workload detected (max CPU {feat.max_val:.1f}%, "
                     f"burst ratio {feat.burst_ratio_p99_mean:.1f}x, weekly autocorr "
                     f"{feat.weekly_autocorr:.2f}, 7d forecast peak {feat.forecast_peak_7d:.1f}%). "
-                    "Termination blocked. Review a stop/start schedule."
+                    "CPU alone cannot establish an approved stop window."
                 ),
             )
 
-        # 2. True Zombie: sustained near-zero CPU, no seasonal periodicity, flat 7d forecast
+        # 2. Low utilization: sustained near-zero CPU, no seasonal periodicity, flat 7d forecast
         if (
             feat.mean < EC2_ZOMBIE_MEAN_MAX
             and feat.p95 < EC2_ZOMBIE_P95_MAX
             and feat.max_val < 10.0
-            and feat.idle_streak_hours >= min(EC2_ZOMBIE_IDLE_STREAK_MIN, feat.sample_count)
+            and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN
             and feat.weekly_autocorr < 0.35
             and feat.forecast_peak_7d < EC2_ZOMBIE_P95_MAX
         ):
@@ -254,15 +251,17 @@ class WorkloadDetector:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.TERMINATE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=confidence,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
-                    f"Sustained zombie idle state (mean CPU {feat.mean:.2f}%, p95 "
+                    f"Sustained low CPU (mean CPU {feat.mean:.2f}%, p95 "
                     f"{feat.p95:.2f}%, idle streak {feat.idle_streak_hours}h, weekly autocorr "
-                    f"{feat.weekly_autocorr:.2f}). Review termination risks with the owner."
+                    f"{feat.weekly_autocorr:.2f}). "
+                    "Workload dependencies and recovery needs are unverified."
                 ),
             )
 
@@ -271,14 +270,16 @@ class WorkloadDetector:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.OVER_PROVISIONED,
-                recommended_action=ActionType.RIGHTSIZE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=0.84,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Consistent low-ceiling utilization (mean CPU {feat.mean:.1f}%, "
-                    f"p95 {feat.p95:.1f}% < 25%). Downsize one instance tier (~50% savings)."
+                    f"p95 {feat.p95:.1f}% < 25%). "
+                    "Memory demand and capacity requirements are unknown."
                 ),
             )
 
@@ -286,6 +287,7 @@ class WorkloadDetector:
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.HEALTHY,
             recommended_action=ActionType.NO_ACTION,
+            evidence_status=EvidenceStatus.OBSERVED,
             confidence_score=0.90,
             weekly_autocorr=feat.weekly_autocorr,
             burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
@@ -301,20 +303,19 @@ class WorkloadDetector:
         feat: SignalFeatures,
     ) -> MLVerdict:
         # Zero database connections across the entire lookback window
-        if feat.max_val <= 0.0 and feat.idle_streak_hours >= min(
-            EC2_ZOMBIE_IDLE_STREAK_MIN, feat.sample_count
-        ):
+        if feat.max_val <= 0.0 and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.DELETE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=0.98,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Zero DatabaseConnections recorded across {feat.idle_streak_hours}h "
-                    "lookback window. Review retention and recovery before considering deletion."
+                    "lookback window. Dependencies and recovery needs remain unknown."
                 ),
             )
 
@@ -322,14 +323,15 @@ class WorkloadDetector:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.OVER_PROVISIONED,
-                recommended_action=ActionType.RIGHTSIZE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=0.82,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Low peak connection concurrency (p95={feat.p95:.1f} connections). "
-                    "Downsize DB instance class."
+                    "Connections alone cannot establish capacity requirements."
                 ),
             )
 
@@ -337,6 +339,7 @@ class WorkloadDetector:
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.HEALTHY,
             recommended_action=ActionType.NO_ACTION,
+            evidence_status=EvidenceStatus.OBSERVED,
             confidence_score=0.91,
             weekly_autocorr=feat.weekly_autocorr,
             burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
@@ -349,20 +352,19 @@ class WorkloadDetector:
         finding: ResourceFinding,
         feat: SignalFeatures,
     ) -> MLVerdict:
-        if feat.max_val <= 0.0 and feat.idle_streak_hours >= min(
-            EC2_ZOMBIE_IDLE_STREAK_MIN, feat.sample_count
-        ):
+        if feat.max_val <= 0.0 and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN:
             return MLVerdict(
                 resource_id=finding.resource_id,
                 workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.DELETE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
                 confidence_score=0.98,
                 weekly_autocorr=feat.weekly_autocorr,
                 burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
                 idle_streak_hours=feat.idle_streak_hours,
                 rationale=(
                     f"Zero BytesOutToDestination across {feat.idle_streak_hours}h. "
-                    "Review gateway dependencies and Elastic IP usage before removal."
+                    "Gateway dependencies are unknown."
                 ),
             )
 
@@ -370,6 +372,7 @@ class WorkloadDetector:
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.HEALTHY,
             recommended_action=ActionType.NO_ACTION,
+            evidence_status=EvidenceStatus.OBSERVED,
             confidence_score=0.92,
             weekly_autocorr=feat.weekly_autocorr,
             burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
@@ -378,86 +381,72 @@ class WorkloadDetector:
         )
 
     def _classify_structural_resource(self, finding: ResourceFinding) -> MLVerdict:
-        """Classify structural waste resources discovered without CloudWatch time series."""
-        if finding.resource_type in {ResourceType.EBS_VOLUME, ResourceType.EBS_SNAPSHOT}:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.DELETE,
-                confidence_score=0.99 if finding.resource_type == ResourceType.EBS_VOLUME else 0.95,
-                rationale=(
-                    f"Structurally unattached/orphaned {finding.resource_type.value} "
-                    "incurring continuous storage charges."
-                ),
-            )
-
-        if finding.resource_type == ResourceType.ELASTIC_IP:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.RELEASE,
-                confidence_score=0.99,
-                rationale="Unassociated Elastic IP incurring hourly idle IPv4 charges.",
-            )
-
-        if finding.resource_type == ResourceType.S3_BUCKET:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.ABORT_MULTIPART,
-                confidence_score=0.96,
-                rationale=(
-                    "Incomplete S3 multipart upload fragments leaking storage without "
-                    "an AbortIncompleteMultipartUpload lifecycle policy."
-                ),
-            )
-
-        if finding.resource_type == ResourceType.LOAD_BALANCER:
-            if finding.estimated_monthly_savings_usd > 0.0:
+        meta = finding.metadata
+        if finding.resource_type == ResourceType.EBS_VOLUME:
+            if gp3_savings(finding):
                 return MLVerdict(
                     resource_id=finding.resource_id,
-                    workload_pattern=WorkloadPattern.ZOMBIE,
-                    recommended_action=ActionType.DELETE,
-                    confidence_score=0.97,
-                    rationale="Active Load Balancer with zero registered targets.",
+                    workload_pattern=WorkloadPattern.OVER_PROVISIONED,
+                    recommended_action=ActionType.UPGRADE_GP3,
+                    evidence_status=EvidenceStatus.ELIGIBLE,
+                    confidence_score=1.0,
+                    rationale=(
+                        "Tagged for gp3 review. Verify performance, dependencies and recovery "
+                        "with the owner before any change."
+                    ),
                 )
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.HEALTHY,
-                recommended_action=ActionType.NO_ACTION,
-                confidence_score=0.95,
-                rationale="Load Balancer has active registered targets.",
+            if finding.state == "available":
+                reason = (
+                    "Available volume with no attachments. Ownership, dependencies and "
+                    "recovery needs are unverified."
+                )
+            elif meta.get("inventory_complete") is False:
+                reason = "Incomplete instance or volume inventory. Deferring gp3 review."
+            elif meta.get("volume_type") == "gp2":
+                reason = (
+                    "Cannot confirm gp3 review tags, a compatible data attachment "
+                    "and positive modeled savings."
+                )
+            else:
+                reason = "Volume attachment state is unknown."
+        elif finding.resource_type == ResourceType.ELASTIC_IP:
+            reason = (
+                "Unassociated address. Ownership and dependencies are unverified."
+                if finding.state == "unassociated"
+                else "Address association is unknown."
             )
-
-        return MLVerdict(
-            resource_id=finding.resource_id,
-            workload_pattern=WorkloadPattern.UNKNOWN,
-            recommended_action=ActionType.NO_ACTION,
-            confidence_score=0.5,
-            rationale="Structural classification fallback.",
-        )
-
-    def _compute_savings(self, finding: ResourceFinding, verdict: MLVerdict) -> float:
-        """Calculate conservative recoverable monthly savings capped at monthly_cost_usd."""
-        if verdict.recommended_action in {
-            ActionType.TERMINATE,
-            ActionType.DELETE,
-            ActionType.RELEASE,
-            ActionType.ABORT_MULTIPART,
-        }:
-            ratio = FULL_SAVINGS_RATIO
-        elif verdict.recommended_action == ActionType.SCHEDULE_STOP:
-            ratio = SCHEDULE_STOP_SAVINGS_RATIO
-        elif verdict.recommended_action == ActionType.RIGHTSIZE:
-            ratio = RIGHTSIZE_SAVINGS_RATIO
-        elif verdict.recommended_action == ActionType.UPGRADE_GP3:
-            ratio = 0.20
-        elif verdict.recommended_action == ActionType.ADD_VPC_ENDPOINT:
-            return min(finding.monthly_cost_usd, 18.0)
+        elif finding.resource_type == ResourceType.LOAD_BALANCER:
+            targets = meta.get("registered_targets")
+            reason = (
+                "Target discovery incomplete."
+                if targets is None
+                else f"Found {targets} registered targets. Routing and dependencies are unverified."
+            )
+            if meta.get("tags_known") is False:
+                reason += " Protection tags unknown."
+        elif finding.resource_type == ResourceType.S3_BUCKET:
+            lifecycle = meta.get("has_abort_lifecycle")
+            if finding.region == "unknown":
+                reason = "Bucket location unknown. Multipart inventory unavailable."
+            else:
+                reason = (
+                    f"Observed {meta['stale_upload_count']} stale multipart uploads."
+                    if "stale_upload_count" in meta
+                    else "Multipart upload count unknown."
+                )
+                if not meta.get("enumeration_complete"):
+                    reason += " Upload or part enumeration incomplete."
+                reason += (
+                    " Lifecycle status unknown."
+                    if lifecycle is None
+                    else " Abort rule observed."
+                    if lifecycle
+                    else " No enabled abort rule observed."
+                )
+            reason += " Protection and scope for other uploads are unverified."
         else:
-            return 0.0
-
-        return min(finding.monthly_cost_usd, round(finding.monthly_cost_usd * ratio, 2))
+            reason = "Insufficient structural evidence."
+        return self._defer(finding, reason)
 
     @staticmethod
     def _max_idle_streak(arr: np.ndarray, threshold: float) -> int:

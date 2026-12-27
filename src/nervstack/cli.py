@@ -7,7 +7,6 @@ import json
 import re
 import secrets
 from collections.abc import Iterable
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -25,7 +24,7 @@ from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.paths import PathError, directory, make_directory, regular_file, separate, writable
-from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
+from nervstack.policy import NervStackPolicy, actionable_savings, enforce_policy_guardrails
 from nervstack.scanners.base import (
     AsyncScanRunner,
     PricingCatalog,
@@ -126,6 +125,17 @@ def _write_pr_bundle(
     patched_files: dict[str, str],
 ) -> None:
     """Export proposals and estimated savings for human review."""
+    by_id = {v.resource_id: v for v in report.verdicts}
+    amounts = {
+        f.resource_id: actionable_savings(f, by_id.get(f.resource_id)) for f in report.findings
+    }
+    if patches != report.patches or any(
+        not amounts.get(p.finding_id)
+        or p.monthly_savings_usd != amounts[p.finding_id]
+        or not TerraformPatchEngine.is_gp3_preview(p)
+        for p in patches
+    ):
+        raise ExportError("Cannot export unverified proposals.")
     patches_payload = [p.model_dump(mode="json") for p in patches]
     combined_diff = "\n".join(p.unified_diff for p in patches if p.unified_diff)
     total_patch_savings = round(sum(p.monthly_savings_usd for p in patches), 2)
@@ -156,6 +166,13 @@ def _write_pr_bundle(
             f"`{patch.risk_level.value}` | ${patch.monthly_savings_usd:,.2f} |"
         )
 
+    if report.verdicts:
+        lines.extend(["", "## Evidence and limitations", ""])
+        for verdict in report.verdicts:
+            lines.append(
+                f"- `{label(verdict.resource_id)}` ({verdict.evidence_status.value}) "
+                f"`{label(verdict.rationale)}`"
+            )
     if patched_files:
         lines.extend(["", "## Files Previewed in Memory (HCL Syntax Only)", ""])
         for rel_path in sorted(patched_files):
@@ -226,17 +243,19 @@ async def _execute_scan(
                 ).scan_all_regions(),
             )
             raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
-            cache = nullcontext() if settings.demo_mode else FinOpsLakehouse(settings=settings)
-            with cache as cache_lake:
-                metrics = await CloudWatchMetricsFetcher(
-                    runner=runner, settings=settings
-                ).fetch_for_findings(
-                    raw_findings, lookback_days=settings.lookback_days, lakehouse=cache_lake
-                )
+            metrics = await CloudWatchMetricsFetcher(
+                runner=runner, settings=settings
+            ).fetch_for_findings(
+                raw_findings,
+                lookback_days=settings.lookback_days,
+                end_time=started_at,
+            )
         finally:
             runner.shutdown()
 
-        classified_findings, verdicts = WorkloadDetector().analyze_findings(raw_findings, metrics)
+        classified_findings, verdicts = WorkloadDetector().analyze_findings(
+            raw_findings, metrics, observation_time=started_at, lookback_days=settings.lookback_days
+        )
         classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
             classified_findings, verdicts, policy
         )
@@ -247,7 +266,9 @@ async def _execute_scan(
             primary_region=settings.aws_regions[0],
         )
     patches = (
-        engine.generate_patches(classified_findings, verdicts, blocks=blocks) if engine else []
+        engine.generate_patches(classified_findings, verdicts, blocks=blocks, policy=policy)
+        if engine
+        else []
     )
     warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
     for note in policy_notes:
@@ -269,7 +290,7 @@ async def _execute_scan(
     )
 
     with FinOpsLakehouse(settings=settings) as lake:
-        lake.ingest_report(report, metrics)
+        lake.ingest_report(report, metrics, policy=policy)
         lake.export_parquet_lake(scan_id)
 
     return report, metrics
@@ -348,6 +369,8 @@ def scan(
     for finding in report.findings:
         verdict = verdict_by_id.get(finding.resource_id)
         pattern = verdict.workload_pattern.value if verdict else "unknown"
+        if pattern == "zombie":
+            pattern = "low activity"
         action = verdict.recommended_action.value if verdict else "no_action"
         label = finding.name or finding.resource_id
         table.add_row(
@@ -361,10 +384,20 @@ def scan(
         )
 
     console.print(table)
+    for warning in report.warnings:
+        if warning["scope"] not in {"policy_guardrail", "savings_plans"}:
+            console.print(f"Incomplete inventory in {warning['scope']}.", markup=False)
+    for finding, verdict in zip(report.findings, report.verdicts, strict=True):
+        console.print(
+            f"{finding.name or finding.resource_id} [{verdict.evidence_status.value}] "
+            f"{verdict.rationale}",
+            markup=False,
+            highlight=False,
+        )
     console.print(
         Panel(
             f"Monthly Spend: [bold]${report.total_monthly_spend_usd:,.2f}[/bold] | "
-            f"Estimated Savings: [bold green]"
+            f"Actionable Estimated Savings: [bold green]"
             f"${report.total_potential_savings_usd:,.2f}/mo[/bold green] | "
             f"Terraform Previews: [bold]{len(report.patches)}[/bold]",
             title="NervStack",
@@ -380,7 +413,7 @@ def report(
     ] = None,
     limit: Annotated[
         int,
-        typer.Option("--limit", min=1, max=100, help="Maximum top offenders to display."),
+        typer.Option("--limit", min=1, max=100, help="Maximum observations to display."),
     ] = 10,
     data_dir: Annotated[
         Path | None,
@@ -391,7 +424,7 @@ def report(
         typer.Option("--json", help="Emit structured JSON output instead of Rich tables."),
     ] = False,
 ) -> None:
-    """Query DuckDB lakehouse for waste summary by service, top offenders, and scan trends."""
+    """Query DuckDB for observed costs, evidence and reviewable savings estimates."""
     settings = _build_settings(data_dir=data_dir)
     try:
         with FinOpsLakehouse(settings=settings) as lake:
@@ -411,7 +444,7 @@ def report(
         typer.echo(json.dumps(payload, indent=2))
         return
 
-    svc_table = Table(title="Spend & Recoverable Savings by Service")
+    svc_table = Table(title="Spend & Actionable Estimates by Service")
     svc_table.add_column("Cloud")
     svc_table.add_column("Resource Type")
     svc_table.add_column("Count", justify="right")
@@ -427,7 +460,7 @@ def report(
         )
     console.print(svc_table)
 
-    off_table = Table(title=f"Top {limit} Cost Offenders")
+    off_table = Table(title=f"Top {limit} Cost Observations")
     off_table.add_column("Resource")
     off_table.add_column("Region")
     off_table.add_column("Pattern")
@@ -437,11 +470,17 @@ def report(
         off_table.add_row(
             str(row["name"] or row["resource_id"]),
             row["region"],
-            row["workload_pattern"],
+            "low activity" if row["workload_pattern"] == "zombie" else row["workload_pattern"],
             row["recommended_action"],
             f"${row['estimated_monthly_savings_usd']:,.2f}",
         )
     console.print(off_table)
+    for row in offenders:
+        console.print(
+            f"{row['name'] or row['resource_id']} [{row['evidence_status']}] {row['rationale']}",
+            markup=False,
+            highlight=False,
+        )
 
 
 @app.command()
@@ -460,7 +499,12 @@ def patch(
     ] = None,
 ) -> None:
     """Preview Terraform proposals as unified diffs. Only HCL syntax is checked."""
-    report = _run_cli_scan(_build_settings(demo=demo), tf_dir, output_dir)
+    settings = _build_settings(demo=demo)
+    if demo and "lookback_days" not in settings.model_fields_set:
+        settings.lookback_days = 14
+    report = _run_cli_scan(settings, tf_dir, output_dir)
+    if not report.patches:
+        typer.echo("No eligible Terraform proposals. See the scan report for evidence limitations.")
     for patch in report.patches:
         console.print(f"[bold]{patch.resource_block}[/bold] ({patch.action_type.value})")
         console.print(patch.unified_diff, markup=False, highlight=False)
