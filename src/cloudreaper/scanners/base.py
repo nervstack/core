@@ -151,11 +151,15 @@ class PricingCatalog:
         cache_path: Path | None = None,
         ttl_seconds: int = PRICING_CACHE_TTL_SECONDS,
         enable_live_api: bool = True,
+        use_disk_cache: bool = True,
     ) -> None:
         self._cache_path = cache_path or (get_settings().data_dir / "pricing_cache.json")
         self._ttl_seconds = ttl_seconds
         self._enable_live_api = enable_live_api
-        self._memory_cache: dict[str, dict[str, float]] = self._load_disk_cache()
+        self._use_disk_cache = use_disk_cache
+        self._memory_cache: dict[str, dict[str, float]] = (
+            self._load_disk_cache() if use_disk_cache else {}
+        )
 
     def _load_disk_cache(self) -> dict[str, dict[str, float]]:
         if not self._cache_path.exists():
@@ -241,7 +245,8 @@ class PricingCatalog:
             else _fallback_hourly_rate(resource_type, normalized_tier)
         )
         self._memory_cache[cache_key] = {"hourly_usd": resolved, "fetched_at": now}
-        self._persist_disk_cache()
+        if self._use_disk_cache:
+            self._persist_disk_cache()
         return resolved
 
     def estimate_monthly_cost(
@@ -363,6 +368,7 @@ class BaseScanner(ABC):
         self.pricing = pricing or PricingCatalog(
             cache_path=self.settings.data_dir / "pricing_cache.json",
             enable_live_api=not self.settings.demo_mode,
+            use_disk_cache=not self.settings.demo_mode,
         )
 
     @abstractmethod

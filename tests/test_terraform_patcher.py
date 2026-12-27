@@ -6,9 +6,10 @@ import asyncio
 from pathlib import Path
 
 import hcl2
-from moto import mock_aws
 
 from cloudreaper.config import Settings
+from cloudreaper.demo import SAMPLE_INFRA
+from cloudreaper.demo.seed_moto import synthetic_aws
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.ml.detector import WorkloadDetector
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
@@ -23,16 +24,13 @@ from cloudreaper.schemas import (
     RiskLevel,
     WorkloadPattern,
 )
-from demo.seed_moto import configure_mock_aws_env, seed_aws_resources
 
 
 def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
     """Verify all 8 sample_infra blocks patch cleanly and round-trip through python-hcl2."""
-    configure_mock_aws_env()
 
     async def _run() -> list[object]:
-        with mock_aws():
-            seed_aws_resources()
+        with synthetic_aws():
             cfg = Settings(demo_mode=True)
             ec2, rds, net = await asyncio.gather(
                 EC2EBSScanner(settings=cfg).scan_all_regions(),
@@ -44,7 +42,7 @@ def test_terraform_patcher_end_to_end_moto_and_hcl2_roundtrip() -> None:
                 findings, lookback_days=14
             )
             updated, verdicts = WorkloadDetector().analyze_findings(findings, metrics)
-            engine = TerraformPatchEngine("demo/sample_infra")
+            engine = TerraformPatchEngine(SAMPLE_INFRA)
             patches = engine.generate_patches(updated, verdicts)
             rendered = engine.preview_patched_files(patches)
             return [patches, rendered]
@@ -149,3 +147,9 @@ resource "aws_s3_bucket" "data_lake" {
     assert "aws_s3_bucket_lifecycle_configuration" in patched_hcl
     assert "days_after_initiation = 7" in patched_hcl
     hcl2.loads(patched_hcl)
+
+
+def test_demo_is_not_part_of_an_enclosing_workspace() -> None:
+    """Scanning a checkout or installed package must not discover its demo as customer HCL."""
+    assert TerraformPatchEngine(SAMPLE_INFRA.parent).index_workspace() == []
+    assert len(TerraformPatchEngine(SAMPLE_INFRA).index_workspace()) == 8

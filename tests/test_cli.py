@@ -8,6 +8,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from cloudreaper.cli import app
+from cloudreaper.demo import SAMPLE_INFRA
 
 runner = CliRunner()
 
@@ -19,7 +20,7 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path) -> None:
     tf_copy_dir = tmp_path / "infra"
     tf_copy_dir.mkdir()
     (tf_copy_dir / "main.tf").write_text(
-        Path("demo/sample_infra/main.tf").read_text(encoding="utf-8"),
+        (SAMPLE_INFRA / "main.tf").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 

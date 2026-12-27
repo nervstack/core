@@ -1,3 +1,4 @@
+# Synthetic CloudReaper fixture for local previews only. Never deploy.
 terraform {
   required_version = ">= 1.5.0"
 

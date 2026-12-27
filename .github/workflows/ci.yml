@@ -4,17 +4,61 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install -e ".[ml,dev]"
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -v
+      - run: python -m pytest -v
       - run: cloudreaper doctor --demo --json
       - run: cloudreaper policy-check --json
+      - name: Build from sdist and exercise the base wheel outside the checkout
+        run: |
+          python -m build
+          python -m venv "$RUNNER_TEMP/runtime"
+          source "$RUNNER_TEMP/runtime/bin/activate"
+          python -m pip install dist/*.whl
+          python -m pip check
+          cd "$(mktemp -d)"
+          cloudreaper --help
+          cloudreaper scan --demo --output-dir bundle
+          python -c 'import json; assert len(json.load(open("bundle/patches.json"))) == 8'
+          python -c 'from cloudreaper.api.server import app, dashboard; assert b"runScan(" in dashboard().body'
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t cloudreaper:ci .
+      - name: Check private startup, packaged dashboard and offline demo
+        run: |
+          id=$(docker run --detach --network none cloudreaper:ci)
+          trap 'docker logs "$id"; docker rm -f "$id"' EXIT
+          test "$(docker exec "$id" id -u)" != 0
+          docker exec "$id" python -c '
+          import time
+          from urllib.request import urlopen
+          for _ in range(30):
+              try:
+                  assert b"cloudreaper" in urlopen("http://127.0.0.1:8000/health", timeout=2).read()
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("Health check timed out")
+          assert b"runScan(" in urlopen("http://127.0.0.1:8000/", timeout=2).read()'
+          docker exec "$id" cloudreaper scan --demo

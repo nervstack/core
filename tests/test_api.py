@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 
 import hcl2
+import pytest
 from fastapi.testclient import TestClient
 
 from cloudreaper.api.server import app
+from cloudreaper.demo import SAMPLE_INFRA
 
 client = TestClient(app)
 
@@ -22,6 +24,7 @@ def test_health_and_dashboard_html() -> None:
     page = client.get("/")
     assert page.status_code == 200
     assert "CloudReaper by InfraNerv" in page.text
+    assert "runScan(true)" in page.text
 
 
 def test_scan_lifecycle_and_patch_apply_endpoints(tmp_path: Path) -> None:
@@ -32,7 +35,7 @@ def test_scan_lifecycle_and_patch_apply_endpoints(tmp_path: Path) -> None:
     tf_copy_dir.mkdir()
     target_tf = tf_copy_dir / "main.tf"
     target_tf.write_text(
-        Path("demo/sample_infra/main.tf").read_text(encoding="utf-8"),
+        (SAMPLE_INFRA / "main.tf").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
 
@@ -87,3 +90,26 @@ def test_scan_lifecycle_and_patch_apply_endpoints(tmp_path: Path) -> None:
     assert apply_data["patch_count"] == 8
     parsed_hcl = hcl2.loads(target_tf.read_text(encoding="utf-8"))
     assert "removed" in parsed_hcl
+
+
+def test_api_demo_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preview packaged Terraform without permitting implicit writes to it."""
+    monkeypatch.chdir(tmp_path)
+    response = client.post("/api/scans", json={"demo": True, "data_dir": str(tmp_path)})
+    assert response.status_code == 200
+    assert response.json()["account_mode"] == "demo"
+    assert len(response.json()["patches"]) == 8
+    refused = client.post("/api/patches/apply", json={"demo": True, "apply": True})
+    assert refused.status_code == 422
+    assert "writable fixture copy" in refused.json()["detail"]
+
+    copy = tmp_path / "renamed"
+    copy.mkdir()
+    (copy / "main.tf").write_bytes((SAMPLE_INFRA / "main.tf").read_bytes())
+    preview = client.post(
+        "/api/patches/apply",
+        json={"demo": True, "scan_id": response.json()["scan_id"], "tf_dir": str(copy)},
+    )
+    assert preview.status_code == 200
+    assert preview.json()["patch_count"] == 8
+    assert preview.json()["applied_files"] == []

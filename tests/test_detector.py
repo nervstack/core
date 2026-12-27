@@ -7,9 +7,9 @@ from datetime import timedelta
 
 import numpy as np
 import pytest
-from moto import mock_aws
 
 from cloudreaper.config import Settings
+from cloudreaper.demo.seed_moto import synthetic_aws
 from cloudreaper.ml.detector import WorkloadDetector
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
 from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
@@ -23,7 +23,6 @@ from cloudreaper.schemas import (
     WorkloadPattern,
     utc_now,
 )
-from demo.seed_moto import configure_mock_aws_env, seed_aws_resources
 
 
 def _build_series(
@@ -48,11 +47,9 @@ def _build_series(
 
 def test_detector_end_to_end_moto_separates_zombies_from_sunday_batch() -> None:
     """Verify full scan -> CloudWatch -> ML pipeline protects sunday-billing-aggregator."""
-    configure_mock_aws_env()
 
     async def _run() -> tuple[list[ResourceFinding], dict[str, object]]:
-        with mock_aws():
-            seeded = seed_aws_resources()
+        with synthetic_aws() as seeded:
             cfg = Settings(demo_mode=True)
             ec2, rds, net = await asyncio.gather(
                 EC2EBSScanner(settings=cfg).scan_all_regions(),

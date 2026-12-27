@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from cloudreaper.config import Settings, get_settings
+from cloudreaper.demo import SAMPLE_INFRA
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.ml.detector import WorkloadDetector
 from cloudreaper.policy import ReaperPolicy, enforce_policy_guardrails
@@ -53,6 +54,13 @@ def _build_settings(
         updates["duckdb_path"] = data_dir / "cloudreaper.duckdb"
         updates["parquet_dir"] = data_dir / "lake"
     return base.model_copy(update=updates) if updates else base
+
+
+def _terraform_dir(tf_dir: Path | None, demo: bool) -> Path:
+    """Use bundled examples only in demo mode. Preserve the live workspace default."""
+    if tf_dir is not None:
+        return tf_dir
+    return SAMPLE_INFRA if demo else Path("demo/sample_infra")
 
 
 def _write_pr_bundle(
@@ -101,6 +109,8 @@ def _write_pr_bundle(
         for rel_path in sorted(patched_files):
             lines.append(f"- `{rel_path}`")
 
+    if report.account_mode == "demo":
+        lines.insert(2, "**Synthetic demo data. Do not deploy these changes.**\n")
     (output_dir / "PR_SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -114,13 +124,9 @@ async def _execute_scan(
     runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
     try:
         if settings.demo_mode:
-            from moto import mock_aws
+            from cloudreaper.demo.seed_moto import synthetic_aws
 
-            from demo.seed_moto import configure_mock_aws_env, seed_aws_resources
-
-            configure_mock_aws_env()
-            with mock_aws():
-                seed_aws_resources()
+            with synthetic_aws():
                 ec2, rds, net = await asyncio.gather(
                     EC2EBSScanner(runner=runner, settings=settings).scan_all_regions(),
                     RDSScanner(runner=runner, settings=settings).scan_all_regions(),
@@ -188,7 +194,7 @@ async def _execute_scan(
 def scan(
     demo: Annotated[
         bool,
-        typer.Option("--demo", help="Run against deterministic local moto sandbox environment."),
+        typer.Option("--demo", help="Run against synthetic data in an offline Moto sandbox."),
     ] = False,
     regions: Annotated[
         str | None,
@@ -203,9 +209,9 @@ def scan(
         typer.Option("--data-dir", help="Directory for DuckDB store and Parquet lake."),
     ] = None,
     tf_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option("--tf-dir", help="Terraform workspace directory to match for patches."),
-    ] = Path("demo/sample_infra"),
+    ] = None,
     output_dir: Annotated[
         Path | None,
         typer.Option("--output-dir", help="Export GitHub PR dry-run bundle artifacts here."),
@@ -218,6 +224,9 @@ def scan(
         lookback_days=lookback_days,
         data_dir=data_dir,
     )
+    tf_dir = _terraform_dir(tf_dir, demo)
+    if demo:
+        console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
     report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
 
     engine = TerraformPatchEngine(tf_dir)
@@ -334,12 +343,12 @@ def report(
 def patch(
     demo: Annotated[
         bool,
-        typer.Option("--demo", help="Run against deterministic local moto sandbox environment."),
+        typer.Option("--demo", help="Run against synthetic data in an offline Moto sandbox."),
     ] = False,
     tf_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option("--tf-dir", help="Terraform workspace directory to patch."),
-    ] = Path("demo/sample_infra"),
+    ] = None,
     apply: Annotated[
         bool,
         typer.Option("--apply", help="Write AST-validated HCL changes to target .tf files."),
@@ -351,6 +360,11 @@ def patch(
 ) -> None:
     """Generate AST-validated Terraform HCL patches and unified diffs."""
     settings = _build_settings(demo=demo)
+    tf_dir = _terraform_dir(tf_dir, demo)
+    if apply and tf_dir.resolve() == SAMPLE_INFRA:
+        raise typer.BadParameter("Specify --tf-dir with a writable copy of the demo fixture")
+    if demo:
+        console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
     report_obj, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
     engine = TerraformPatchEngine(tf_dir)
     patched_files = engine.preview_patched_files(report_obj.patches) if report_obj.patches else {}
@@ -360,9 +374,7 @@ def patch(
 
     if apply and patched_files:
         for rel_file, new_content in patched_files.items():
-            target = Path(rel_file)
-            if not target.exists():
-                target = tf_dir / Path(rel_file).name
+            target = engine.resolve_patch_file(rel_file)
             target.write_text(new_content, encoding="utf-8")
             console.print(f"[green]Applied AST-validated HCL to {target}[/green]")
     else:
@@ -402,12 +414,13 @@ def export_ddl(
 @app.command()
 def doctor(
     demo: Annotated[bool, typer.Option("--demo")] = False,
-    tf_dir: Annotated[Path, typer.Option("--tf-dir")] = Path("demo/sample_infra"),
+    tf_dir: Annotated[Path | None, typer.Option("--tf-dir")] = None,
     data_dir: Annotated[Path | None, typer.Option("--data-dir")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Run pre-flight health checks for DuckDB, AWS STS auth, and Terraform AST."""
     settings = _build_settings(demo=demo, data_dir=data_dir)
+    tf_dir = _terraform_dir(tf_dir, demo)
     checks: list[dict[str, str]] = []
     try:
         with FinOpsLakehouse(settings=settings):
@@ -429,7 +442,7 @@ def doctor(
         checks.append({"check": "terraform_ast", "status": "fail", "detail": str(exc)})
     if settings.demo_mode:
         checks.append(
-            {"check": "aws_identity", "status": "ok", "detail": "Offline moto sandbox mode"}
+            {"check": "aws_identity", "status": "ok", "detail": "Offline synthetic Moto sandbox"}
         )
     else:
         try:

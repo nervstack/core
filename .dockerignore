@@ -1,0 +1,21 @@
+# Allow only the build metadata, Python sources and two runtime assets.
+**
+!pyproject.toml
+!README.md
+!NOTICE
+!src/cloudreaper/**/*.py
+!src/cloudreaper/dashboard/index.html
+!src/cloudreaper/demo/sample_infra/main.tf
+
+# Keep nested tool environments and private directories out even if they contain Python.
+**/.venv*/
+**/venv/
+**/env/
+**/.aws/
+**/.terraform/
+**/__pycache__/
+**/node_modules/
+**/build/
+**/dist/
+**/data/
+**/.*/**

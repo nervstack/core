@@ -12,6 +12,7 @@ from typing import Any
 
 import hcl2
 
+from cloudreaper.demo import SAMPLE_INFRA
 from cloudreaper.schemas import (
     ActionType,
     MLVerdict,
@@ -90,8 +91,16 @@ class IndexedTerraformBlock:
 class TerraformPatchEngine:
     """Maps MLVerdict decisions to AST-validated Terraform HCL patches."""
 
-    def __init__(self, tf_dir: Path | str = Path("demo/sample_infra")) -> None:
+    def __init__(self, tf_dir: Path | str = SAMPLE_INFRA) -> None:
         self.tf_dir = Path(tf_dir)
+
+    def _in_workspace(self, path: Path) -> bool:
+        """Keep the bundled example separate even when scanning a parent checkout."""
+        root = self.tf_dir.resolve()
+        resolved = path.resolve()
+        return resolved.is_relative_to(root) and (
+            root == SAMPLE_INFRA or not resolved.is_relative_to(SAMPLE_INFRA)
+        )
 
     def index_workspace(self) -> list[IndexedTerraformBlock]:
         """Parse all .tf files in tf_dir via python-hcl2 and locate exact block line spans."""
@@ -100,6 +109,8 @@ class TerraformPatchEngine:
 
         indexed: list[IndexedTerraformBlock] = []
         for tf_file in sorted(self.tf_dir.rglob("*.tf")):
+            if not self._in_workspace(tf_file):
+                continue
             source = tf_file.read_text(encoding="utf-8")
             try:
                 parsed = hcl2.loads(source)
@@ -167,7 +178,7 @@ class TerraformPatchEngine:
 
         rendered: dict[str, str] = {}
         for rel_file, file_patches in by_file.items():
-            target_path = self._resolve_patch_file(rel_file)
+            target_path = self.resolve_patch_file(rel_file)
             lines = target_path.read_text(encoding="utf-8").splitlines(keepends=True)
 
             # Apply bottom-up so earlier line spans remain valid
@@ -184,13 +195,13 @@ class TerraformPatchEngine:
 
         return rendered
 
-    def _resolve_patch_file(self, target_file: str) -> Path:
-        candidate = Path(target_file)
-        if candidate.exists():
-            return candidate
-        alt = self.tf_dir / candidate.name
-        if alt.exists():
-            return alt
+    def resolve_patch_file(self, target_file: str) -> Path:
+        """Resolve the workspace-prefixed paths produced by index_workspace, never via CWD."""
+        target = Path(target_file)
+        # A cached preview may be opened against a renamed copy of the workspace.
+        for candidate in (self.tf_dir.parent / target, self.tf_dir / target.name):
+            if self._in_workspace(candidate) and candidate.is_file():
+                return candidate
         msg = f"Cannot locate Terraform target file '{target_file}'"
         raise FileNotFoundError(msg)
 

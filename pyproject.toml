@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cloudreaper"
 dynamic = ["version"]
-description = "CloudReaper by InfraNerv — Predictive AWS FinOps & Automated Terraform Remediation Engine"
+description = "Local-first AWS FinOps analysis and reviewable Terraform recommendations"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -19,42 +19,42 @@ keywords = ["aws", "finops", "terraform", "cloud", "ml", "duckdb"]
 dependencies = [
     "uvicorn>=0.32.0",
     "fastapi>=0.115.0",
-    "httpx>=0.27.0",
     "boto3",
+    "botocore",
+    "moto[cloudwatch,ec2,elbv2,rds,s3]>=5,<6",
     "pydantic>=2",
     "pydantic-settings",
-    "typer",
+    "typer>=0.12",
     "rich",
     "duckdb",
     "pyarrow",
-    "python-hcl2",
+    "python-hcl2>=7",
     "pyyaml>=6.0",
-]
-
-[project.optional-dependencies]
-ml = [
     "numpy",
     "pandas",
     "scikit-learn",
     "statsmodels",
 ]
+
+[project.optional-dependencies]
+# Backwards-compatible extras. Both are now part of the base installation.
+ml = []
+api = []
 ai = [
     "pygithub",
 ]
-api = [
-    "fastapi",
-    "uvicorn",
-]
 dev = [
-    "moto",
+    "build",
+    "httpx>=0.27.0",
     "pytest",
     "pytest-asyncio",
     "ruff",
 ]
 
 [project.urls]
-Homepage = "https://infranerv.io"
-Repository = "https://github.com/AyushYaduvanshi/cloudreaper"
+Homepage = "https://github.com/nerv-EvanG/cloudreaper"
+Repository = "https://github.com/nerv-EvanG/cloudreaper"
+Issues = "https://github.com/nerv-EvanG/cloudreaper/issues"
 
 [project.scripts]
 cloudreaper = "cloudreaper.cli:app"
@@ -64,6 +64,16 @@ path = "src/cloudreaper/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cloudreaper"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/cloudreaper/**/*.py",
+    "/src/cloudreaper/dashboard/index.html",
+    "/src/cloudreaper/demo/sample_infra/main.tf",
+    "/tests/**/*.py",
+    "/docs/**/*.md",
+    "/NOTICE",
+]
 
 [tool.ruff]
 target-version = "py311"

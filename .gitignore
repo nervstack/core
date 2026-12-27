@@ -1,28 +1,66 @@
-# Python & Virtual Environments
-.venv/
+# Python environments, tooling and distributions
+.venv*/
+venv/
+env/
+ENV/
 __pycache__/
 *.py[cod]
 *.egg-info/
-dist/
-build/
+.eggs/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage*
+htmlcov/
+coverage.xml
+dist/
+build/
 
-# Secrets & Cloud Credentials
+# Private configuration and credentials
+.aws/
+.aws-credentials
 .env
 .env.*
+!.env.example
+!.env.template
 *.pem
 *.key
+*.p12
 
-# Terraform State & Local Cache
+# Terraform working data (keep provider locks and examples)
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
-tfplan.binary
+tfplan
+tfplan.*
+*.tfvars
+*.tfvars.json
+.terraformrc
+terraform.rc
+crash.*.log
 
-# Local Data Lake & DuckDB Databases
+# Local scan data and exported review bundles
 data/
 *.duckdb
-*.duckdb.wal
+*.duckdb.*
 *.parquet
+pricing_cache.json
+pr_dry_run_bundle/
+patches.json
+remediation.patch
+PR_SUMMARY.md
+
+# Local development
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+*.log
+*.tmp
+tmp/
+node_modules/
+.next/

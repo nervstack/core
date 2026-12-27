@@ -81,11 +81,11 @@
     <header>
       <div class="brand">
         <h1>CloudReaper by InfraNerv</h1>
-        <p>Multi-Cloud FinOps Lakehouse, ML Workload Classifier &amp; AST-Validated Terraform Patcher</p>
+        <p>Synthetic AWS demo · Estimated savings and Terraform previews for review</p>
       </div>
       <div class="controls">
         <span class="status" id="status-text">Ready</span>
-        <button id="btn-scan" onclick="runScan(true)">Run Demo Scan</button>
+        <button id="btn-scan" onclick="runScan(true)">Run Synthetic Demo</button>
         <button class="secondary" id="btn-pr" onclick="exportBundle()">Export PR Bundle</button>
       </div>
     </header>
@@ -192,15 +192,15 @@
     }
 
     async function runScan(demo = true) {
-      document.getElementById("status-text").textContent = "Scanning AWS & running ML detector...";
+      document.getElementById("status-text").textContent = "Analyzing synthetic AWS data...";
       const res = await fetch("/api/scans", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ demo, lookback_days: 14, tf_dir: "demo/sample_infra" }),
+        body: JSON.stringify({ demo, lookback_days: 14 }),
       });
       const data = await res.json();
       renderScan(data);
-      document.getElementById("status-text").textContent = `Completed ${data.scan_id}`;
+      document.getElementById("status-text").textContent = `Completed ${data.account_mode} scan ${data.scan_id}`;
     }
 
     async function exportBundle() {

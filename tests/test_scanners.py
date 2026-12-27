@@ -9,16 +9,15 @@ from pathlib import Path
 
 import boto3
 import pytest
-from moto import mock_aws
 
 from cloudreaper.config import Settings
+from cloudreaper.demo.seed_moto import SeededEnvironment, synthetic_aws
 from cloudreaper.scanners.base import PricingCatalog
 from cloudreaper.scanners.cloudwatch import CloudWatchMetricsFetcher
 from cloudreaper.scanners.ec2_ebs import EC2EBSScanner
 from cloudreaper.scanners.network_s3 import NetworkS3Scanner
 from cloudreaper.scanners.rds import RDSScanner
 from cloudreaper.schemas import ResourceType
-from demo.seed_moto import SeededEnvironment, configure_mock_aws_env, seed_aws_resources
 
 
 @pytest.fixture
@@ -36,9 +35,8 @@ def demo_settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 def seeded_aws() -> Iterator[SeededEnvironment]:
     """Spin up an isolated multi-region moto AWS environment per test."""
-    configure_mock_aws_env()
-    with mock_aws():
-        yield seed_aws_resources()
+    with synthetic_aws() as env:
+        yield env
 
 
 def test_pricing_catalog_caching_and_fallback(tmp_path: Path) -> None:

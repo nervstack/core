@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
+from unittest.mock import patch
 
 import boto3
-from moto import mock_aws
+from botocore.httpsession import URLLib3Session
+from moto import mock_aws, settings
 
 from cloudreaper.schemas import MetricSeries
 
@@ -36,13 +39,26 @@ class SeededEnvironment:
     total_metric_points_published: int
 
 
-def configure_mock_aws_env() -> None:
-    """Force dummy AWS credentials so moto never hits real AWS or IMDS."""
-    os.environ["AWS_ACCESS_KEY_ID"] = "testing"
-    os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"  # noqa: S105
-    os.environ["AWS_SECURITY_TOKEN"] = "testing"  # noqa: S105
-    os.environ["AWS_SESSION_TOKEN"] = "testing"  # noqa: S105
-    os.environ["AWS_DEFAULT_REGION"] = PRIMARY_REGION
+@contextmanager
+def synthetic_aws(seed: int = 42) -> Iterator[SeededEnvironment]:
+    """Seed only inside in-process Moto and fail closed if a request escapes it."""
+    if settings.TEST_SERVER_MODE or settings.is_test_proxy_mode():
+        raise RuntimeError("The demo requires in-process Moto")
+    with patch.dict(os.environ):
+        for key in list(os.environ):
+            if key.startswith("AWS_"):
+                del os.environ[key]
+        os.environ.update(
+            AWS_CONFIG_FILE=os.devnull,
+            AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+            AWS_EC2_METADATA_DISABLED="true",
+            AWS_DEFAULT_REGION=PRIMARY_REGION,
+        )
+        with (
+            patch.object(URLLib3Session, "send", side_effect=RuntimeError("Demo is offline")),
+            mock_aws(),
+        ):
+            yield _seed_aws_resources(seed)
 
 
 def _chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -128,7 +144,7 @@ def _publish_metric_series(
     return len(metric_data)
 
 
-def seed_aws_resources(seed: int = 42) -> SeededEnvironment:
+def _seed_aws_resources(seed: int) -> SeededEnvironment:
     """Provision multi-region AWS waste and 14-day CloudWatch metrics inside moto."""
     ec2_primary = boto3.client("ec2", region_name=PRIMARY_REGION)
     ec2_secondary = boto3.client("ec2", region_name=SECONDARY_REGION)
@@ -364,9 +380,8 @@ def generate_30day_demo_metrics(
 
 
 if __name__ == "__main__":
-    configure_mock_aws_env()
-    with mock_aws():
-        seeded = seed_aws_resources()
+    with synthetic_aws() as seeded:
+        print("Synthetic AWS demo")
         series_30d = generate_30day_demo_metrics(seeded)
         print("Regions:", seeded.regions)
         print("Zombie EC2 IDs:", seeded.zombie_instance_ids)

@@ -9,7 +9,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from cloudreaper.cli import _build_settings, _execute_scan, _write_pr_bundle
+from cloudreaper import __version__
+from cloudreaper.cli import _build_settings, _execute_scan, _terraform_dir, _write_pr_bundle
+from cloudreaper.demo import SAMPLE_INFRA
 from cloudreaper.iac.terraform_patcher import TerraformPatchEngine
 from cloudreaper.schemas import ScanReport, TerraformPatch
 from cloudreaper.storage.lakehouse import FinOpsLakehouse
@@ -19,7 +21,7 @@ _DASHBOARD_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.
 app = FastAPI(
     title="CloudReaper API",
     description="FinOps telemetry lakehouse, hybrid ML workload detector, and Terraform patch API.",
-    version="0.1.0",
+    version=__version__,
 )
 
 # In-memory cache of ScanReport objects by scan_id for patch preview/apply & PR bundle export
@@ -32,7 +34,7 @@ class ScanRequest(BaseModel):
     demo: bool = True
     regions: list[str] | None = None
     lookback_days: int = Field(default=14, ge=7, le=90)
-    tf_dir: str = "demo/sample_infra"
+    tf_dir: Path | None = None
     data_dir: str | None = None
     output_dir: str | None = None
 
@@ -42,7 +44,7 @@ class PatchApplyRequest(BaseModel):
 
     scan_id: str | None = None
     demo: bool = True
-    tf_dir: str = "demo/sample_infra"
+    tf_dir: Path | None = None
     data_dir: str | None = None
     apply: bool = False
     output_dir: str | None = None
@@ -70,7 +72,7 @@ async def create_scan(req: ScanRequest) -> dict[str, Any]:
     """Execute a scan, persist to DuckDB + Parquet lakehouse, and return scan results."""
     regions_csv = ",".join(req.regions) if req.regions else None
     data_path = Path(req.data_dir) if req.data_dir else None
-    tf_path = Path(req.tf_dir)
+    tf_path = _terraform_dir(req.tf_dir, req.demo)
 
     settings = _build_settings(
         demo=req.demo,
@@ -148,7 +150,9 @@ def get_scan_detail(
 @app.post("/api/patches/apply")
 async def apply_patches(req: PatchApplyRequest) -> dict[str, Any]:
     """Generate, AST-validate, optionally apply Terraform patches, and export PR bundle."""
-    tf_path = Path(req.tf_dir)
+    tf_path = _terraform_dir(req.tf_dir, req.demo)
+    if req.apply and tf_path.resolve() == SAMPLE_INFRA:
+        raise HTTPException(status_code=422, detail="Specify tf_dir with a writable fixture copy")
     data_path = Path(req.data_dir) if req.data_dir else None
     settings = _build_settings(demo=req.demo, data_dir=data_path)
 
@@ -168,9 +172,7 @@ async def apply_patches(req: PatchApplyRequest) -> dict[str, Any]:
     applied_files: list[str] = []
     if req.apply and patched_files:
         for rel_file, content in patched_files.items():
-            target = Path(rel_file)
-            if not target.exists():
-                target = tf_path / Path(rel_file).name
+            target = engine.resolve_patch_file(rel_file)
             target.write_text(content, encoding="utf-8")
             applied_files.append(str(target))
 
