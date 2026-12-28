@@ -147,6 +147,7 @@ def test_release_manifest_and_runtime_dependencies():
     assets = {
         "src/nervstack/dashboard/index.html",
         "src/nervstack/dashboard/dashboard.css",
+        "src/nervstack/dashboard/favicon.svg",
         "src/nervstack/dashboard/dashboard.js",
         "src/nervstack/demo/sample_infra/main.tf",
     }

@@ -14,6 +14,7 @@
 !src/nervstack/config.py
 !src/nervstack/dashboard/__init__.py
 !src/nervstack/dashboard/dashboard.css
+!src/nervstack/dashboard/favicon.svg
 !src/nervstack/dashboard/dashboard.js
 !src/nervstack/dashboard/index.html
 !src/nervstack/demo/__init__.py

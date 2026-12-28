@@ -97,7 +97,12 @@ class LocalAccess:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
-                MutableHeaders(scope=message).update(_HEADERS)
+                headers = MutableHeaders(scope=message)
+                headers.update(_HEADERS)
+                # Permit just the static tab icon on a validated dashboard origin.
+                host = request.headers.get("host")
+                if scope["path"] == "/" and message["status"] == 200 and host in self.hosts:
+                    headers["Content-Security-Policy"] += f"; img-src http://{host}/favicon.svg"
             await send(message)
 
         request = Request(scope, receive)

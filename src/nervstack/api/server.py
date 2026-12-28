@@ -140,6 +140,11 @@ def dashboard() -> HTMLResponse:
     return HTMLResponse((_DASHBOARD / "index.html").read_text(encoding="utf-8"))
 
 
+@router.get("/favicon.svg")
+def favicon() -> Response:
+    return Response((_DASHBOARD / "favicon.svg").read_bytes(), media_type="image/svg+xml")
+
+
 @router.get("/dashboard.js")
 def script() -> Response:
     return Response((_DASHBOARD / "dashboard.js").read_bytes(), media_type="text/javascript")

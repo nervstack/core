@@ -39,6 +39,7 @@ for path, marker in (
     ("/", b"/dashboard.js"),
     ("/dashboard.js", b"runScan("),
     ("/dashboard.css", b":root"),
+    ("/favicon.svg", b"<svg"),
 ):
     if marker not in request(path, auth=False):
         raise SystemExit("Dashboard asset missing")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -92,7 +93,17 @@ def test_health_and_dashboard_html(client: TestClient, token: str, no_work: Mock
         "eval(",
     ):
         assert forbidden not in js
-    assert js.index("!response.ok") < js.index("success(await response.json())")
+    assert js.index("!response.ok") < js.index("await response.json()") < js.index("success(data)")
+    for option in (
+        'mode: "same-origin"',
+        'redirect: "error"',
+        'cache: "no-store"',
+        'credentials: "omit"',
+    ):
+        assert option in js
+    assert 'addEventListener("pagehide", lock)' in js
+    assert "demo: true, lookback_days: 14" in js
+    assert "demo: false" not in js
     for message in (
         "Authentication failed",
         "Scan failed",
@@ -100,6 +111,24 @@ def test_health_and_dashboard_html(client: TestClient, token: str, no_work: Mock
         "Bundle export failed",
     ):
         assert message in js
+    no_work.assert_not_called()
+
+
+def test_dashboard_identity(client: TestClient, no_work: Mock):
+    page = client.get("/")
+    assert "<title>NervStack — Local Workspace</title>" in page.text
+    assert "Community Alpha" not in page.text
+    assert "Proof before delete." in page.text and "v0.1.0" in page.text
+    assert page.text.count("https://") == 1
+    assert 'href="https://github.com/nervstack/core" target="_blank"' in page.text
+    assert 'rel="noopener noreferrer" referrerpolicy="no-referrer"' in page.text
+    assert 'rel="icon" type="image/svg+xml" href="/favicon.svg"' in page.text
+    icon = client.get("/favicon.svg")
+    assert icon.headers["content-type"] == "image/svg+xml"
+    assert icon.text.split(' d="')[1].split('"')[0] in page.text
+    assert "#176b62" in icon.text
+    assert page.headers["content-security-policy"].endswith(f"; img-src {URL}/favicon.svg")
+    assert "img-src" not in icon.headers["content-security-policy"]
     no_work.assert_not_called()
 
 
@@ -336,7 +365,16 @@ def test_api_demo_defaults(client: TestClient) -> None:
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
     response = client.post(SCANS, json={})
     assert response.status_code == 200 and response.json()["account_mode"] == "demo"
-    scan_id = response.json()["scan_id"]
+    data = response.json()
+    scan_id = data["scan_id"]
+    assert data["total_monthly_spend_usd"] == 1260.99
+    assert data["total_potential_savings_usd"] == 0
+    assert sum(item["resource_count"] for item in data["waste_by_service"]) == 10
+    assert Counter(row["evidence_status"] for row in data["verdicts"]) == {
+        "protected": 3,
+        "insufficient": 3,
+        "observed": 4,
+    }
     preview = client.post(PREVIEW, json={"scan_id": scan_id})
     assert preview.status_code == 200 and preview.json()["patch_count"] == 0
     assert not Path("bundle").exists()
@@ -460,6 +498,124 @@ def cached_volume(token, monkeypatch, gp2_volume):
         with FinOpsLakehouse(settings=local.settings(True)) as lake:
             lake.ingest_report(report)
         yield client, report
+
+
+def test_dashboard_history_scope(cached_volume):
+    client, report = cached_volume
+    (record,) = client.get(f"{SCANS}?demo=true&limit=20").json()["scans"]
+    assert record["scan_id"] == report.scan_id
+    assert (
+        record["protected_count"] == record["insufficient_count"] == record["unverified_count"] == 0
+    )
+    detail = client.get(f"{SCANS}/{report.scan_id}?demo=true&limit=50").json()
+    assert detail["historical"] and not detail["provider_evidence_refreshed"]
+    assert "verdicts" not in detail and "total_monthly_spend_usd" not in detail
+    assert detail["offenders"][0]["evidence_status"] == "eligible"
+    assert detail["patches"][0]["action_type"] == "upgrade_gp3"
+
+
+def test_dashboard_browser(cached_volume, token):
+    """Optional Playwright regression using real served assets and a controlled gp3 result."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    client, report = cached_volume
+    detail = client.get(f"{SCANS}/{report.scan_id}?demo=true&limit=50").json()
+    patch = report.patches[0].model_dump(mode="json")
+    patch["unified_diff"] += "\n+<b>literal diff</b>"
+    scan = {
+        "account_mode": "demo",
+        "scan_id": report.scan_id,
+        "offenders": detail["offenders"],
+        "waste_by_service": detail["waste_by_service"],
+        "verdicts": [v.model_dump(mode="json") for v in report.verdicts],
+        "patches": [patch],
+        "incomplete_inventory": ["synthetic scope"],
+        "total_monthly_spend_usd": None,
+        "total_potential_savings_usd": patch["monthly_savings_usd"],
+    }
+    calls = []
+    rejection = 422
+
+    def respond(route):
+        request = route.request
+        path = request.url.removeprefix(URL)
+        calls.append(path)
+        if path in {"/", "/dashboard.css", "/dashboard.js", "/favicon.svg"}:
+            response = client.get(path)
+            return route.fulfill(body=response.content, headers=dict(response.headers))
+        if (
+            not path.startswith("/api/")
+            or request.headers.get("authorization") != f"Bearer {token}"
+        ):
+            return route.fulfill(status=401)
+        if path == SCANS:
+            assert request.post_data_json == {"demo": True, "lookback_days": 14}
+            return route.fulfill(json=scan)
+        if path == PREVIEW:
+            assert request.post_data_json == {
+                "scan_id": report.scan_id,
+                "demo": True,
+                "export": True,
+            }
+            return route.fulfill(status=rejection)
+        return route.fulfill(json=client.get(path).json())
+
+    with playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+        page = browser.new_page()
+        page.route("**/*", respond)
+        page.goto(URL)
+        assert page.is_disabled("#btn-scan")
+        github = page.get_by_role("link", name="GitHub (opens in a new tab)")
+        github.focus()
+        assert github.get_attribute("href") == "https://github.com/nervstack/core"
+        assert not page.is_visible("#session")
+        page.fill("#token", token)
+        page.press("#token", "Enter")
+        page.click("#btn-scan")
+        page.wait_for_selector("#warning")
+        assert page.inner_text("#kpi-spend") == "—"
+        page.click('nav [data-view="findings"]')
+        before = len(calls)
+        page.fill("#query", "missing")
+        assert "No matching findings" in page.inner_text("#rows")
+        page.fill("#query", "APP-DATA")
+        page.press("#rows button", "Enter")
+        assert "Eligible for review" in page.inner_text("dialog")
+        page.keyboard.press("Escape")
+        assert page.locator("#rows button").evaluate("el => el === document.activeElement")
+        assert len(calls) == before
+        page.click('nav [data-view="history"]')
+        page.click("#records button")
+        page.wait_for_selector("dialog[open]")
+        assert "Historical scan" in page.inner_text("dialog")
+        assert not page.is_visible("#btn-pr")
+        page.keyboard.press("Escape")
+        assert all(path.startswith("/") for path in calls)
+        assert github.get_attribute("href") == "https://github.com/nervstack/core"
+        assert page.inner_text("#auth-state") == "Authenticated"
+        page.get_by_role("button", name="Lock workspace").press("Enter")
+        assert page.inner_text("#auth-state") == "API locked"
+        assert not page.input_value("#token") and page.is_disabled("#btn-pr")
+        assert page.inner_text("#kpi-spend") == "—"
+        page.fill("#token", token)
+        page.press("#token", "Enter")
+        page.click("#btn-scan")
+        page.wait_for_selector("#warning")
+        for rejection in [422, 410, 404, 401]:
+            page.click('nav [data-view="proposals"]')
+            page.wait_for_selector("pre")
+            assert (
+                "<b>literal diff</b>" in page.inner_text("pre")
+                and not page.locator("pre b").count()
+            )
+            page.click("#btn-pr")
+            page.wait_for_selector("pre", state="detached")
+            assert page.is_disabled("#btn-pr")
+            if rejection != 401:
+                page.click("#btn-scan")
+                page.wait_for_selector("#warning")
+        assert page.is_disabled("#btn-scan") and not page.input_value("#token")
+        browser.close()
 
 
 def test_cache_cannot_override_policy_or_protection(cached_volume):

@@ -102,8 +102,11 @@ nervstack serve
 unset NERVSTACK_API_TOKEN
 ```
 
-Open [the dashboard](http://127.0.0.1:8000/), enter the token and choose
-**Run Synthetic Demo**. The page keeps the token in memory. Stop the server
+Open [the dashboard](http://127.0.0.1:8000/), enter the token, choose
+**Unlock**, then **Run Synthetic Demo**. Select a finding to inspect its evidence.
+**Terraform Proposals** can export a local review bundle even when there are
+no proposals. **Scan History** is read-only. Lock the workspace to clear the
+in-memory token. Stop the server
 with Ctrl+C. Never forward or publish the port. See the
 [local API contract](docs/development.md#private-api-and-docker) for directories,
 authentication and preview requests.

@@ -174,6 +174,9 @@ directory and its policy under operator control.
   422. The response includes `scan_started_at` and
   `provider_evidence_refreshed: false`. Only a new scan collects fresh evidence.
 - GET `/api/scans` or `/api/scans/{scan_id}` for history and detail.
+  The dashboard checks the token with a one-record demo history request.
+  Overview uses all verdicts and service totals. Investigation filters cover
+  up to 50 ranked findings. Scan History lists up to 20 demo records.
   Detail is marked historical. It never refreshes provider evidence. Only
   `limit` and `demo=true|false` are accepted. Remove `tf_dir`, `data_dir`,
   `output_dir` and `apply` from clients. Unknown fields and POST query options

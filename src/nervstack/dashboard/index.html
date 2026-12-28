@@ -1,71 +1,179 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NervStack — FinOps &amp; Terraform Remediation Console</title>
-  <link rel="stylesheet" href="/dashboard.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NervStack — Local Workspace</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
 <body>
-  <div class="container">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M21 14A9.2 9.2 0 0 1 10 3 9.2 9.2 0 1 0 21 14Z"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M12 18v3m-4 0h8"/></symbol>
+    <symbol id="cloud" viewBox="0 0 24 24"><path d="M7 19a5 5 0 0 1-1-10 6.5 6.5 0 0 1 12 1 4.5 4.5 0 0 1 0 9Z"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z"/></symbol>
+    <symbol id="wallet" viewBox="0 0 24 24"><path d="M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15V8m1 4h-5v4h5z"/></symbol>
+    <symbol id="coins" viewBox="0 0 24 24"><ellipse cx="9" cy="6" rx="7" ry="3"/><path d="M2 6v9q0 3 7 3M2 11q0 3 7 3m7-8v3"/><circle cx="16" cy="16" r="5"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="export" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="disk" viewBox="0 0 24 24"><path d="M3 14 6 5h12l3 9M3 14h18v6H3zm4 3h1m4 0h1"/></symbol>
+    <symbol id="database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="network" viewBox="0 0 24 24"><path d="M9 3h6v6H9zM3 16h6v5H3zm12 0h6v5h-6zM12 9v4m-6 3v-3h12v3"/></symbol>
+  </svg>
+  <a href="#main" class="skip">Skip to workspace</a>
+  <aside>
+    <div class="identity">
+      <svg viewBox="0 0 32 32" aria-hidden="true" class="mark">
+        <path d="M2 28V8l6-4v20zm9-23 10 10v10L11 15zm13 3 6-4v20l-6 4z"/>
+      </svg>
+      NervStack
+    </div>
+    <nav aria-label="Workspace">
+      <button data-view="overview" aria-current="page" disabled><svg><use href="#grid"/></svg>Overview</button>
+      <button data-view="findings" disabled><svg><use href="#search"/></svg>Findings</button>
+      <button data-view="proposals" disabled><svg><use href="#code"/></svg>Terraform Proposals</button>
+      <button data-view="history" disabled><svg><use href="#clock"/></svg>Scan History</button>
+    </nav>
+    <div class="sidebar-end">
+      <a class="github" href="https://github.com/nervstack/core" target="_blank"
+         rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="GitHub (opens in a new tab)">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82A7.65 7.65 0 0 1 8 3.86c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+        </svg>
+        GitHub
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6L10 14M9 5H4v15h15v-5"/></svg>
+      </a>
+      <button id="theme" aria-pressed="false"><svg><use href="#moon"/></svg>Dark mode<span class="switch"></span></button>
+      <div class="foot"><span><svg><use href="#shield"/></svg>Read-only</span>v0.1.0</div>
+    </div>
+  </aside>
+  <div class="workspace">
     <header>
-      <div class="brand">
-        <h1>NervStack</h1>
-        <p>Proof before delete. Synthetic AWS demo · Estimated savings and Terraform previews</p>
+      <div class="crumb"><svg><use href="#monitor"/></svg>Local workspace <svg><use href="#right"/></svg><strong id="view-name">Overview</strong></div>
+      <span class="demo"><svg><use href="#cloud"/></svg>Synthetic AWS Demo</span>
+      <div class="access">
+        <span id="auth-state">API locked</span>
+        <button id="session" aria-label="Lock workspace" hidden>
+          <svg aria-hidden="true"><use href="#lock"/></svg>Lock
+        </button>
       </div>
-      <div class="controls">
-        <span class="status" id="status-text" role="status">Enter the local API token.</span>
-        <input id="token" type="password" autocomplete="off" spellcheck="false"
-               aria-label="Local API token" placeholder="Local API token" />
-        <button id="btn-scan" disabled>Run Synthetic Demo</button>
-        <button class="secondary" id="btn-pr" disabled>Export PR Bundle</button>
-      </div>
+      <button id="btn-scan" class="primary" disabled><svg><use href="#play"/></svg>Run Synthetic Demo</button>
     </header>
-
-    <section class="grid-kpis">
-      <div class="card">
-        <div class="label">Monthly Spend Audited</div>
-        <div class="value" id="kpi-spend">$0.00</div>
+    <main id="main" tabindex="-1">
+      <div class="heading">
+        <h1 tabindex="-1">Overview</h1>
+        <div id="metadata" hidden><span><svg><use href="#clock"/></svg>14-day window</span>
+          <button class="link" id="scan-info">Scan details<svg><use href="#right"/></svg></button>
+        </div>
+        <button id="refresh" hidden>Refresh history</button>
       </div>
-      <div class="card">
-        <div class="label">Actionable Estimate / Mo</div>
-        <div class="value green" id="kpi-savings">$0.00</div>
-      </div>
-      <div class="card">
-        <div class="label">Terraform Proposals</div>
-        <div class="value" id="kpi-patches">0</div>
-      </div>
-      <div class="card">
-        <div class="label">Active Scan ID</div>
-        <div class="value" id="kpi-scan-id">—</div>
-      </div>
-    </section>
-
-    <section class="main-grid">
-      <div class="card">
-        <h2>Observations and evidence</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Resource</th>
-              <th>Type</th>
-              <th>Pattern</th>
-              <th>Action</th>
-              <th class="right">Savings/mo</th>
-            </tr>
-          </thead>
-          <tbody id="findings-body"></tbody>
-        </table>
-      </div>
-
-      <div class="card">
-        <h2>Terraform Previews (Unified Diff)</h2>
-        <div id="patch-list"></div>
-        <pre id="diff-viewer">Select a Terraform patch to inspect its unified diff.</pre>
-      </div>
-    </section>
+      <p id="status-text" role="status"></p>
+      <p id="warning" class="notice insufficient" hidden></p>
+      <p id="stale" class="notice insufficient" hidden></p>
+      <section id="welcome" class="panel">
+        <svg viewBox="0 0 160 120" class="stack" aria-hidden="true">
+          <path d="m10 74 70 36 70-36-70-36z"/>
+          <path d="m10 57 70 36 70-36-70-36z"/>
+          <path d="m10 40 70 36 70-36-70-36z"/>
+          <path d="m54 41 19 10 33-19" fill="none" stroke-width="4"/>
+        </svg>
+        <div>
+          <h2 id="welcome-title">Unlock local workspace</h2>
+          <p id="intro">Enter the API token from your local server. It stays in memory for this page only.</p>
+          <form id="auth" autocomplete="off">
+            <input id="token" type="password" autocomplete="off" spellcheck="false" maxlength="128"
+                   aria-label="Local API token" placeholder="Local API token" required>
+            <button class="primary" id="unlock" disabled>Unlock</button>
+          </form>
+        </div>
+      </section>
+      <section id="overview" aria-label="Scan overview">
+        <dl class="kpis panel">
+          <div><dt><svg><use href="#wallet"/></svg>Modeled monthly spend</dt><dd id="kpi-spend">—</dd></div>
+          <div><dt><svg><use href="#coins"/></svg>Est. actionable savings / mo</dt><dd id="kpi-savings">—</dd></div>
+          <div><dt><svg><use href="#search"/></svg>Findings</dt><dd id="kpi-count">—</dd></div>
+          <div><dt><svg><use href="#code"/></svg>Terraform proposals</dt><dd id="kpi-patches">—</dd></div>
+        </dl>
+        <div id="results" hidden>
+          <div class="charts">
+            <section class="panel">
+              <h2>Evidence status</h2>
+              <p class="meta">All scan verdicts</p>
+              <div class="distribution">
+                <div class="ring" aria-hidden="true">
+                  <svg viewBox="0 0 120 120" id="donut"></svg>
+                  <div><strong id="total"></strong>Findings</div>
+                </div>
+                <div id="legend"></div>
+              </div>
+            </section>
+            <section class="panel">
+              <h2>Modeled cost by resource type</h2>
+              <p class="meta">All scanned resources · USD per month</p>
+              <div id="services"></div>
+            </section>
+          </div>
+          <section class="panel">
+            <div class="panel-head">
+              <h2 id="top-title">Highest-cost findings</h2>
+              <button class="link" data-view="findings">View findings <svg><use href="#arrow"/></svg></button>
+            </div>
+            <div id="top"></div>
+          </section>
+        </div>
+      </section>
+      <section id="findings" aria-label="Investigate findings" hidden>
+        <div class="panel">
+          <div id="filters">
+            <label class="query"><svg><use href="#search"/></svg>
+              <input type="search" id="query" placeholder="Search findings" aria-label="Search findings" autocomplete="off">
+            </label>
+            <select id="type" aria-label="Resource type"></select>
+            <select id="region" aria-label="Region"></select>
+            <select id="evidence" aria-label="Evidence status"></select>
+            <select id="sort" aria-label="Sort findings">
+              <option value="cost">Cost ↓</option><option value="cost-up">Cost ↑</option>
+              <option value="savings">Savings ↓</option><option value="savings-up">Savings ↑</option>
+              <option value="name">Name A–Z</option><option value="name-reverse">Name Z–A</option>
+            </select>
+            <button class="link" id="reset">Reset</button>
+          </div>
+          <p class="scope" id="result-count" role="status"></p>
+          <div id="rows"></div>
+        </div>
+      </section>
+      <section id="proposals" aria-label="Review proposals" hidden>
+        <div class="panel" id="review"></div>
+        <div class="panel bundle">
+          <div><h2>Local review bundle</h2>
+            <p>Exports the report and any diffs to the configured directory. No remote pull request, Terraform execution or infrastructure changes.</p>
+            <p class="meta">The server rechecks policy and source. Evidence expires 15 minutes after scan start.</p>
+          </div>
+          <button id="btn-pr" disabled><svg><use href="#export"/></svg>Export review bundle</button>
+        </div>
+      </section>
+      <section id="history" aria-label="Historical records" hidden>
+        <p>Historical records · Latest 20 synthetic scans. Evidence has not been refreshed. Exports are unavailable here.</p>
+        <div id="records" class="panel"></div>
+      </section>
+      <footer>Proof before delete. <span>All costs and savings are modeled estimates in USD.</span></footer>
+    </main>
   </div>
-
+  <dialog aria-labelledby="drawer-title">
+    <div class="panel-head"><h2 id="drawer-title"></h2><button id="dismiss" aria-label="Close details" autofocus><svg><use href="#close"/></svg></button></div>
+    <div id="details"></div>
+  </dialog>
 </body>
 </html>
