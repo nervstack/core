@@ -21,14 +21,16 @@ from nervstack.paths import (
     atomic_file,
     directory,
     make_directory,
+    read_text,
     regular_file,
     separate,
     writable,
 )
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
-from nervstack.schemas import MetricSeries, ScanReport, utc_now
+from nervstack.schemas import EvidenceStatus, MetricSeries, ResourceType, ScanReport, utc_now
 
 _SAFE_SCAN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_DB_CONFIG: dict[str, Any] = {"enable_external_access": False, "temp_directory": "", "threads": 1}
 
 SCANS_ARROW_SCHEMA = pa.schema(
     [
@@ -96,6 +98,21 @@ def _validate_scan_id(scan_id: str) -> str:
     return scan_id
 
 
+def _report_strings(value: str, count: int, length: int) -> list[str]:
+    """Bound stored context before returning it to the dashboard."""
+    try:
+        items = json.loads(value)
+    except (ValueError, TypeError, RecursionError):
+        raise PathError("Invalid stored scan metadata.") from None
+    if (
+        not isinstance(items, list)
+        or len(items) > count
+        or any(not isinstance(item, str) or len(item) > length for item in items)
+    ):
+        raise PathError("Invalid stored scan metadata.")
+    return items
+
+
 def validate_storage(settings: Settings) -> tuple[Path, Path, Path]:
     """Preflight application paths without creating a database or touching AWS."""
     root = directory(writable(settings.data_dir), private=True)
@@ -126,6 +143,51 @@ def validate_storage(settings: Settings) -> tuple[Path, Path, Path]:
     for name in ("findings", "metrics"):
         directory(lake / name, output=True)
     return root, db, lake
+
+
+def validate_report_directory(path: Path) -> Path:
+    """Only a private, cleanly closed CLI database can be opened for inspection."""
+    root = directory(writable(path), private=True, required=True, read_only=True)
+    return _closed_database(root / "nervstack.duckdb")
+
+
+def _closed_database(path: Path) -> Path:
+    db = regular_file(path, required=True)
+    info = db.stat()
+    if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise PathError("Use a private, operator-owned report database.")
+    for suffix in (".wal", ".wal.tmp", ".wal.checkpoint", ".tmp"):
+        if regular_file(db.with_name(db.name + suffix)).exists():
+            raise PathError("Close the report database cleanly before inspection.")
+    return db
+
+
+def managed_storage(base: Settings, account: str) -> Settings:
+    """Each verified account owns a database, cache and lake. Demo uses a distinct root."""
+    root = directory(writable(base.data_dir), private=True)
+    if account == "demo":
+        target = root / "demo"
+    elif re.fullmatch(r"[0-9]{12}", account):
+        target = directory(root / "accounts", private=True) / account
+    else:
+        raise PathError("Choose the 12-digit account from a saved scan or use --demo.")
+    settings = base.at_directory(target)
+    settings._storage_owner = account
+    validate_storage(settings)
+    return settings
+
+
+def remember_report(base: Settings, account: str) -> None:
+    """Only a local selector, never credentials or a path supplied by a client."""
+    with atomic_file(directory(base.data_dir, private=True) / "last-report") as stream:
+        stream.write(account.encode("ascii"))
+
+
+def last_report(base: Settings) -> str:
+    selector = regular_file(directory(writable(base.data_dir), private=True) / "last-report")
+    if not selector.exists():
+        raise PathError("No managed report yet. Run an analysis or use report --data-dir PATH.")
+    return read_text(selector, 12)
 
 
 def validate_partitions(lake: Path) -> None:
@@ -160,26 +222,63 @@ def _partition(value: str) -> str:
 class FinOpsLakehouse:
     """Embedded DuckDB warehouse and Hive-partitioned Parquet lake manager."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self, settings: Settings | None = None, *, read_only: bool = False, legacy_cli: bool = False
+    ) -> None:
+        if read_only and settings is None:
+            raise PathError("Report inspection requires explicit storage.")
         self.settings = settings or get_settings()
+        self.read_only = read_only
+        self._include_metadata = not read_only or legacy_cli
+        if read_only:
+            self.duckdb_path = (
+                _closed_database(validate_storage(self.settings)[1])
+                if legacy_cli
+                else validate_report_directory(self.settings.data_dir)
+            )
+            if self.duckdb_path != regular_file(self.settings.duckdb_path, required=True):
+                raise PathError("Report inspection requires the CLI database.")
+            try:
+                self._conn = duckdb.connect(
+                    str(self.duckdb_path), read_only=True, config=_DB_CONFIG
+                )
+            except duckdb.Error as exc:
+                raise PathError(
+                    "Cannot open report database. Close writers and check compatibility."
+                ) from exc
+            try:
+                self._check_owner()
+                self._check_report_schema(legacy_cli=legacy_cli)
+                self._review_views(legacy_cli=legacy_cli)
+            except BaseException:
+                self.close()
+                raise
+            return
         _, self.duckdb_path, self.parquet_dir = validate_storage(self.settings)
         make_directory(self.duckdb_path.parent)
         wal = self.duckdb_path.with_name(self.duckdb_path.name + ".wal")
-        new_files = [path for path in (self.duckdb_path, wal) if not path.exists()]
+        self._new_files = [path for path in (self.duckdb_path, wal) if not path.exists()]
         # Bound parallel index construction during the atomic telemetry insert.
-        self._conn = duckdb.connect(
-            str(self.duckdb_path),
-            config={"enable_external_access": False, "temp_directory": "", "threads": 1},
-        )
+        self._conn = duckdb.connect(str(self.duckdb_path), config=_DB_CONFIG)
         try:
+            if self.settings._storage_owner and self.duckdb_path in self._new_files:
+                self._conn.execute("CREATE TABLE managed_owner (owner_id VARCHAR PRIMARY KEY)")
+                self._conn.execute(
+                    "INSERT INTO managed_owner VALUES (?)", [self.settings._storage_owner]
+                )
+            self._check_owner()
             self.initialize_schema()
-            if os.name == "posix":
-                for path in new_files:
-                    if regular_file(path).exists():
-                        path.chmod(0o600)
+            self._secure_created_files()
         except BaseException:
             self.close()
             raise
+
+    def _secure_created_files(self) -> None:
+        """Cover embedded writers where the host process controls the file creation mask."""
+        if os.name == "posix" and not self.read_only:
+            for path in self._new_files:
+                if regular_file(path).exists() and path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
 
     def __enter__(self) -> Self:
         return self
@@ -195,6 +294,78 @@ class FinOpsLakehouse:
     def close(self) -> None:
         """Close the underlying DuckDB connection cleanly."""
         self._conn.close()
+
+    def _check_owner(self) -> None:
+        """Fail closed if a database was relocated into a different account directory."""
+        expected = self.settings._storage_owner
+        if expected is None:
+            return
+        if not self._conn.execute("""
+            SELECT 1 FROM duckdb_tables() WHERE schema_name='main' AND table_name='managed_owner'
+        """).fetchone() or self._conn.execute(
+            "SELECT owner_id FROM managed_owner LIMIT 2"
+        ).fetchall() != [(expected,)]:
+            raise PathError("Report account mismatch. Check the selected storage directory.")
+        if (
+            self.read_only
+            and self._conn.execute(
+                "SELECT 1 FROM scans WHERE account_mode IS DISTINCT FROM ? LIMIT 1",
+                ["demo" if expected == "demo" else "live"],
+            ).fetchone()
+        ):
+            raise PathError("Cannot mix synthetic and AWS reports.")
+
+    def _check_report_schema(self, *, legacy_cli: bool) -> None:
+        # The joins and mode boundary depend on unique CLI identities in real tables.
+        keys = self._conn.execute("""
+            SELECT table_name, constraint_column_names FROM duckdb_constraints()
+            WHERE schema_name = 'main' AND constraint_type = 'PRIMARY KEY'
+        """).fetchall()
+        expected = {
+            "scans": ["scan_id"],
+            "findings": ["scan_id", "resource_id"],
+            "verdicts": ["scan_id", "resource_id"],
+            "terraform_patches": ["scan_id", "finding_id", "resource_block"],
+        }
+        if not expected.items() <= dict(keys).items():
+            raise PathError("Incompatible report database.")
+        if self._has_context():
+            context = self._conn.table("scan_context")
+            if (
+                dict(keys).get("scan_context") != ["scan_id"]
+                or context.columns
+                != [
+                    "scan_id",
+                    "lookback_days",
+                    "inventory_complete",
+                    "telemetry_gaps",
+                    "warnings_json",
+                ]
+                or list(map(str, context.types))
+                != ["VARCHAR", "INTEGER", "BOOLEAN", "INTEGER", "VARCHAR"]
+            ):
+                raise PathError("Incompatible stored scan metadata.")
+        for table, schema in (
+            ("scans", SCANS_ARROW_SCHEMA),
+            ("findings", FINDINGS_ARROW_SCHEMA),
+            ("verdicts", VERDICTS_ARROW_SCHEMA),
+        ):
+            stored = self._conn.table(table)
+            # Match the CLI's typed columns, including timezone-aware scan timestamps.
+            expected_types = self._conn.from_arrow(schema.empty_table()).types
+            if (
+                legacy_cli
+                and table == "verdicts"
+                and stored.columns == schema.names[:-1]
+                and stored.types == expected_types[:-1]
+            ):
+                continue
+            if stored.columns != schema.names or stored.types != expected_types:
+                raise PathError("Incompatible report database.")
+        patches = self._conn.table("terraform_patches")
+        types = dict(zip(patches.columns, map(str, patches.types), strict=True))
+        if types.get("action_type") != "VARCHAR" or types.get("monthly_savings_usd") != "DOUBLE":
+            raise PathError("Incompatible proposal data.")
 
     def initialize_schema(self) -> None:
         """Create idempotent analytical tables if they do not exist."""
@@ -297,6 +468,26 @@ class FinOpsLakehouse:
             )
         """)
         self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS scan_context (
+                scan_id VARCHAR PRIMARY KEY, lookback_days INTEGER,
+                inventory_complete BOOLEAN, telemetry_gaps INTEGER, warnings_json VARCHAR
+            )
+        """)
+        self._review_views()
+
+    def _review_views(self, *, legacy_cli: bool = False) -> None:
+        """Connection-local policy projections shared by writers and report readers."""
+        if legacy_cli and "evidence_status" not in self._conn.table("verdicts").columns:
+            # Preserve older CLI reads without running an ALTER on the original file.
+            self._conn.execute("""
+                CREATE OR REPLACE TEMP VIEW report_verdicts AS
+                SELECT *, 'unverified' AS evidence_status FROM verdicts
+            """)
+        else:
+            self._conn.execute(
+                "CREATE OR REPLACE TEMP VIEW report_verdicts AS SELECT * FROM verdicts"
+            )
+        self._conn.execute("""
             CREATE OR REPLACE TEMP VIEW reviewed_findings AS
             WITH joined AS (
                 SELECT f.*, v.workload_pattern, v.confidence_score,
@@ -306,7 +497,7 @@ class FinOpsLakehouse:
                         AND f.resource_type = 'ebs_volume' AND f.state = 'in-use'
                         AND v.workload_pattern = 'over_provisioned'
                         AND f.estimated_monthly_savings_usd > 0 AS eligible
-                FROM findings f LEFT JOIN verdicts v USING (scan_id, resource_id)
+                FROM findings f LEFT JOIN report_verdicts v USING (scan_id, resource_id)
             )
             SELECT * EXCLUDE (eligible) REPLACE (
                 CASE WHEN eligible THEN estimated_monthly_savings_usd ELSE 0 END
@@ -317,6 +508,14 @@ class FinOpsLakehouse:
                     THEN 'Historical or unverified evidence. Run a new scan for review.'
                     ELSE rationale END AS rationale
             ) FROM joined
+        """)
+        self._conn.execute("""
+            CREATE OR REPLACE TEMP VIEW reviewed_patches AS
+            SELECT p.* FROM terraform_patches p
+            JOIN reviewed_findings f ON f.scan_id = p.scan_id AND f.resource_id = p.finding_id
+            WHERE f.recommended_action = 'upgrade_gp3'
+                AND p.action_type = f.recommended_action
+                AND p.monthly_savings_usd = f.estimated_monthly_savings_usd
         """)
 
     def _insert_arrow(self, target: str, data: pa.Table | pa.RecordBatchReader) -> None:
@@ -354,6 +553,18 @@ class FinOpsLakehouse:
     ) -> dict[str, int]:
         """Atomically ingest a ScanReport and aligned telemetry series via PyArrow."""
         scan_id = _validate_scan_id(report.scan_id)
+        owner = self.settings._storage_owner
+        if (
+            owner is None
+            and self._conn.execute("""
+            SELECT 1 FROM duckdb_tables() WHERE schema_name='main' AND table_name='managed_owner'
+        """).fetchone()
+        ):
+            raise PathError(
+                "Use managed storage without an explicit data directory for this account."
+            )
+        if owner is not None and report.account_mode != ("demo" if owner == "demo" else "live"):
+            raise PathError("Cannot mix synthetic and AWS reports.")
         scan_date = report.started_at.date().isoformat()
 
         findings, verdicts, _ = enforce_policy_guardrails(
@@ -446,9 +657,27 @@ class FinOpsLakehouse:
                     """,
                     [scan_id, scan_id],
                 )
-                for table in ("scans", "findings", "verdicts", "metrics", "terraform_patches"):
+                for table in (
+                    "scans",
+                    "findings",
+                    "verdicts",
+                    "metrics",
+                    "terraform_patches",
+                    "scan_context",
+                ):
                     self._conn.execute(f"DELETE FROM {table} WHERE scan_id = ?", [scan_id])  # noqa: S608
             self._insert_arrow("scans", scans_table)
+            if report.lookback_days is not None:
+                self._conn.execute(
+                    "INSERT INTO scan_context VALUES (?, ?, ?, ?, ?)",
+                    [
+                        scan_id,
+                        report.lookback_days,
+                        report.inventory_complete,
+                        report.telemetry_gaps,
+                        json.dumps(report.collection_notes),
+                    ],
+                )
             self._insert_arrow("findings", findings_table)
             self._insert_arrow("verdicts", verdicts_table)
             if metrics:
@@ -487,6 +716,8 @@ class FinOpsLakehouse:
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
+        finally:
+            self._secure_created_files()
 
         return {
             "findings": len(findings),
@@ -521,6 +752,8 @@ class FinOpsLakehouse:
 
     def export_parquet_lake(self, scan_id: str) -> dict[str, Path]:
         """Export findings and metrics to ZSTD-compressed Hive-partitioned Parquet files."""
+        if self.read_only:
+            raise PathError("Report inspection cannot export data.")
         scan_id = _validate_scan_id(scan_id)
         validate_storage(self.settings)
         roots = {name: self.parquet_dir / name for name in ("findings", "metrics")}
@@ -574,13 +807,14 @@ class FinOpsLakehouse:
                         writer.write_batch(batch)
         if previous:
             self._conn.execute("DELETE FROM replaced_partitions WHERE scan_id = ?", [scan_id])
+            self._secure_created_files()
         return roots
 
     def _resolve_target_scan_id(self, scan_id: str | None) -> str | None:
         if scan_id is not None:
             return _validate_scan_id(scan_id)
         row = self._conn.execute(
-            "SELECT scan_id FROM scans ORDER BY started_at DESC LIMIT 1"
+            "SELECT scan_id FROM scans ORDER BY started_at DESC, scan_id DESC LIMIT 1"
         ).fetchone()
         return str(row[0]) if row else None
 
@@ -640,13 +874,13 @@ class FinOpsLakehouse:
                 f.estimated_monthly_savings_usd,
                 COALESCE(f.workload_pattern, 'unknown'),
                 f.recommended_action, COALESCE(f.confidence_score, 0.0),
-                f.evidence_status, f.rationale, f.state, f.metadata_json
+                f.evidence_status, f.rationale, f.state, IF(?, NULL, f.metadata_json)
             FROM reviewed_findings f
             WHERE f.scan_id = ?
             ORDER BY f.estimated_monthly_savings_usd DESC, f.monthly_cost_usd DESC, f.resource_id
             LIMIT ?
             """,
-            [target_id, limit],
+            [not self._include_metadata, target_id, limit],
         ).fetchall()
 
         return [
@@ -665,7 +899,9 @@ class FinOpsLakehouse:
                 "evidence_status": str(row[11]),
                 "rationale": str(row[12]),
                 "state": str(row[13]),
-                "metadata": {
+                "metadata": None
+                if row[14] is None
+                else {
                     key: value
                     for key, value in json.loads(row[14]).items()
                     if key not in {"instance_tags", "is_orphaned"}
@@ -697,8 +933,15 @@ class FinOpsLakehouse:
             row == expected.get(row["finding_id"]) for row in saved
         )
 
+    def _has_context(self) -> bool:
+        return bool(
+            self._conn.execute("""
+            SELECT 1 FROM duckdb_tables() WHERE schema_name='main' AND table_name='scan_context'
+        """).fetchone()
+        )
+
     def get_scan_trend(
-        self, limit: int = 30, *, account_mode: str | None = None
+        self, limit: int = 30, *, account_mode: str | None = None, scan_id: str | None = None
     ) -> list[dict[str, Any]]:
         """Return chronological historical scan totals for trend visualization."""
         rows = self._conn.execute(
@@ -708,24 +951,40 @@ class FinOpsLakehouse:
                 account_mode,
                 started_at,
                 total_monthly_spend_usd,
-                COALESCE(totals.savings, 0), COALESCE(totals.unverified, 0),
-                COALESCE(totals.protected, 0), COALESCE(totals.insufficient, 0)
+                COALESCE(ROUND(SUM(f.estimated_monthly_savings_usd), 2), 0),
+                COUNT(*) FILTER (WHERE f.evidence_status = 'unverified'),
+                COUNT(*) FILTER (WHERE f.evidence_status = 'protected'),
+                COUNT(*) FILTER (WHERE f.evidence_status = 'insufficient'),
+                regions_json, completed_at,
+                BOOL_OR(json_extract(metadata_json, '$.inventory_complete') = 'false'::JSON
+                     OR json_extract(metadata_json, '$.enumeration_complete') = 'false'::JSON)
             FROM (
                 SELECT * FROM scans WHERE (? IS NULL OR account_mode = ?)
-                ORDER BY started_at DESC LIMIT ?
+                    AND (? IS NULL OR scan_id = ?)
+                ORDER BY started_at DESC, scan_id DESC LIMIT ?
             ) recent
-            LEFT JOIN (
-                SELECT scan_id, ROUND(SUM(estimated_monthly_savings_usd), 2) AS savings,
-                    COUNT(*) FILTER (WHERE evidence_status = 'unverified') AS unverified,
-                    COUNT(*) FILTER (WHERE evidence_status = 'protected') AS protected,
-                    COUNT(*) FILTER (WHERE evidence_status = 'insufficient') AS insufficient
-                FROM reviewed_findings GROUP BY scan_id
-            ) totals USING (scan_id)
-            ORDER BY started_at ASC
+            LEFT JOIN reviewed_findings f USING (scan_id)
+            GROUP BY ALL
+            ORDER BY started_at ASC, scan_id ASC
             """,
-            [account_mode, account_mode, limit],
+            [account_mode, account_mode, scan_id, scan_id, limit],
         ).fetchall()
 
+        metadata = {}
+        if rows and self._has_context():
+            for key, days, complete, gaps, notes in self._conn.execute(
+                "SELECT scan_id, lookback_days, inventory_complete, telemetry_gaps, "
+                "warnings_json FROM scan_context WHERE scan_id IN (SELECT unnest(?))",
+                [[row[0] for row in rows]],
+            ).fetchall():
+                if days is not None and not 7 <= days <= 90 or gaps is not None and gaps < 0:
+                    raise PathError("Invalid stored observation window or telemetry count.")
+                metadata[key] = {
+                    "lookback_days": days,
+                    "inventory_complete": complete,
+                    "telemetry_gaps": gaps,
+                    "collection_notes": _report_strings(notes, 512, 256) if notes else None,
+                }
         return [
             {
                 "scan_id": str(row[0]),
@@ -736,9 +995,57 @@ class FinOpsLakehouse:
                 "unverified_count": int(row[5]),
                 "protected_count": int(row[6]),
                 "insufficient_count": int(row[7]),
+                "regions": _report_strings(row[8], 32, 32),
+                "completed_at": row[9].isoformat() if row[9] else None,
+                **metadata.get(
+                    row[0],
+                    {
+                        "lookback_days": None,
+                        "inventory_complete": None,
+                        "telemetry_gaps": None,
+                        "collection_notes": None,
+                    },
+                ),
+                **({"inventory_complete": False} if row[10] else {}),
             }
             for row in rows
         ]
+
+    def get_live_report(self, scan_id: str | None, limit: int) -> dict[str, Any] | None:
+        """Resolve the live identity first, then aggregate before ranking any findings."""
+        scans = self.get_scan_trend(limit=1, account_mode="live", scan_id=scan_id)
+        if not scans:
+            return None
+        scan = scans[0]
+        target = _validate_scan_id(scan["scan_id"])
+        rows = self._conn.execute(
+            """
+            SELECT evidence_status, COUNT(*),
+                BOOL_AND(cloud_provider = 'aws' AND resource_type IN (SELECT unnest(?)))
+            FROM reviewed_findings WHERE scan_id = ? GROUP BY evidence_status
+        """,
+            [list(ResourceType), target],
+        ).fetchall()
+        counts = {status.value: 0 for status in EvidenceStatus}
+        for status, count, supported in rows:
+            if status not in counts or not supported:
+                raise PathError("Incompatible report data.")
+            counts[status] = count
+        patches = self._conn.execute(
+            "SELECT count(*) FROM reviewed_patches WHERE scan_id = ?", [target]
+        ).fetchone()
+        if patches is None:
+            raise PathError("Cannot read proposal count.")
+        return {
+            **scan,
+            "historical": True,
+            "provider_evidence_refreshed": False,
+            "finding_count": sum(counts.values()),
+            "evidence_counts": counts,
+            "patch_count": patches[0],
+            "waste_by_service": self.get_waste_summary_by_service(target),
+            "offenders": self.get_top_offenders(target, limit),
+        }
 
     def get_patches_for_scan(self, scan_id: str | None = None) -> list[dict[str, Any]]:
         """Return persisted Terraform patches for a given scan_id."""
@@ -748,12 +1055,8 @@ class FinOpsLakehouse:
 
         cursor = self._conn.execute(
             """
-            SELECT p.* EXCLUDE (scan_id) FROM terraform_patches p
-            JOIN reviewed_findings f ON f.scan_id = p.scan_id AND f.resource_id = p.finding_id
-            WHERE p.scan_id = ? AND f.recommended_action = 'upgrade_gp3'
-                AND p.action_type = f.recommended_action
-                AND p.monthly_savings_usd = f.estimated_monthly_savings_usd
-            ORDER BY p.monthly_savings_usd DESC, p.resource_block ASC
+            SELECT * EXCLUDE (scan_id) FROM reviewed_patches WHERE scan_id = ?
+            ORDER BY monthly_savings_usd DESC, resource_block ASC
             """,
             [target_id],
         )
@@ -782,6 +1085,7 @@ class FinOpsLakehouse:
             "cached_at TIMESTAMPTZ NOT NULL, "
             "payload_json VARCHAR NOT NULL)"
         )
+        self._secure_created_files()
         row = self._conn.execute(
             "SELECT payload_json FROM metric_cache WHERE cache_key = ? "
             "AND cached_at <= CURRENT_TIMESTAMP "
@@ -825,6 +1129,7 @@ class FinOpsLakehouse:
             "INSERT OR REPLACE INTO metric_cache VALUES (?, CURRENT_TIMESTAMP, ?)",
             [cache_key, encoded],
         )
+        self._secure_created_files()
 
     def generate_athena_ddl(
         self,

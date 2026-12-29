@@ -11,7 +11,8 @@ python -m venv --without-pip "$runtime"
 python -m pip --python "$runtime/bin/python" install -c "$constraints" pip
 source "$runtime/bin/activate"
 cd "$work"
-unset PYTHONPATH
+unset PYTHONPATH NERVSTACK_DATA_DIR NERVSTACK_PARQUET_DIR NERVSTACK_DUCKDB_PATH
+export XDG_DATA_HOME="$work/xdg"
 python -m pip install --only-binary=:all: -c "$constraints" "${wheel[0]}"
 python -m pip check
 python - <<'PY'
@@ -28,6 +29,7 @@ assert b"/dashboard.js" in dashboard().body and b"runScan(" in script().body and
 Path("original").write_bytes((SAMPLE_INFRA / "main.tf").read_bytes())
 PY
 nervstack --help
+test "$(nervstack storage | head -n 1)" = "Data root: $XDG_DATA_HOME/nervstack"
 test "$(nervstack --version)" = "nervstack $(python -c 'import nervstack; print(nervstack.__version__)')"
 nervstack policy-check --json
 nervstack doctor --demo --json

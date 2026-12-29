@@ -74,7 +74,7 @@ class EC2EBSScanner(BaseScanner):
         by_id = {instance.resource_id: instance for instance in instances}
         for volume in gp2_volumes:
             meta = volume.metadata
-            instance = by_id.get(meta.get("instance_id"))
+            instance = by_id.get(meta.get("instance_id", ""))
             meta["inventory_complete"] = (
                 meta.get("inventory_complete") is True
                 and instance is not None

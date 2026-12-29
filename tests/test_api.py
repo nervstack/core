@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import duckdb
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -18,12 +20,15 @@ from nervstack import cli
 from nervstack.api import server
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
-from nervstack.schemas import ScanReport, TerraformPatch
+from nervstack.ml.detector import WorkloadDetector
+from nervstack.schemas import ResourceFinding, ScanReport, TerraformPatch
 from nervstack.storage.lakehouse import FinOpsLakehouse
 
 URL = "http://127.0.0.1:8000"
 PREVIEW = "/api/patches/preview"
 SCANS = "/api/scans"
+LIVE = "/api/live-reports"
+LATEST = LIVE + "/latest"
 
 
 @pytest.fixture
@@ -177,7 +182,15 @@ def test_launcher(token: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize(
     "method,path",
-    [("GET", SCANS), ("POST", SCANS), ("GET", SCANS + "/scan-one"), ("POST", PREVIEW)],
+    [
+        ("GET", SCANS),
+        ("POST", SCANS),
+        ("GET", SCANS + "/scan-one"),
+        ("POST", PREVIEW),
+        ("GET", LIVE),
+        ("GET", LATEST),
+        ("GET", LIVE + "/scans/scan-one"),
+    ],
 )
 def test_auth_before_parsing_or_access(
     method: str, path: str, token: str, no_work: Mock, tmp_path: Path
@@ -237,6 +250,7 @@ def test_mutation_requests_fail_before_work(
         "parquet_dir",
         "policy",
         "api_allow_live",
+        "live_report_dir",
         "unknown",
     ):
         for endpoint, body in ((PREVIEW, {"scan_id": "scan-one"}), (SCANS, {})):
@@ -250,7 +264,8 @@ def test_mutation_requests_fail_before_work(
             assert client.post(endpoint, json={"apply": apply}).status_code == 422
     for query in ("limit=2&limit=3", "demo=yes", "limit=0", "limit=201"):
         assert client.get(SCANS + "?" + query).status_code == 422
-    for body in (
+    invalid_body: Mapping[str, object]
+    for invalid_body in (
         {"demo": 0},
         {"export": "yes"},
         {"lookback_days": "14"},
@@ -258,7 +273,7 @@ def test_mutation_requests_fail_before_work(
         {"regions": ["../x"]},
         {"regions": ["us-east-1"] * 2},
     ):
-        assert client.post(SCANS, json=body).status_code == 422
+        assert client.post(SCANS, json=invalid_body).status_code == 422
     assert (
         client.post(
             SCANS,
@@ -319,6 +334,7 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         body = {"scan_id": scan_id, "export": True}
         (bundle / "patches.json").unlink()
         response = client.post(PREVIEW, json=body)
+        assert isinstance(client.app, server.FastAPI)
         assert response.json() == {
             "scan_id": scan_id,
             "patch_count": 0,
@@ -399,6 +415,7 @@ def test_live_opt_in_and_cache_context(token: str, monkeypatch: pytest.MonkeyPat
     run = AsyncMock(side_effect=synthetic)
     monkeypatch.setattr(server, "_execute_scan", run)
     with client_for(token) as client:
+        assert client.get(LIVE).status_code == client.get(LATEST).status_code == 403
         first = client.post(SCANS, json={}).json()["scan_id"]
         live = client.post(SCANS, json={"demo": False}).json()["scan_id"]
         assert live != first
@@ -469,8 +486,6 @@ def test_workspace_change_requires_restart(
 @pytest.fixture
 def cached_volume(token, monkeypatch, gp2_volume):
     """A reviewable proposal whose inventory took two minutes to collect."""
-    from nervstack.ml.detector import WorkloadDetector
-
     workspace = Path("infra")
     workspace.mkdir()
     monkeypatch.setenv("NERVSTACK_TF_DIR", str(workspace))
@@ -574,6 +589,8 @@ def test_dashboard_browser(cached_volume, token):
         page.click("#btn-scan")
         page.wait_for_selector("#warning")
         assert page.inner_text("#kpi-spend") == "—"
+        assert "Modeled cost of findings" in page.inner_text("#overview")
+        assert "attached gp3 volumes" in page.inner_text("#cost-scope")
         page.click('nav [data-view="findings"]')
         before = len(calls)
         page.fill("#query", "missing")
@@ -583,6 +600,17 @@ def test_dashboard_browser(cached_volume, token):
         assert "Eligible for review" in page.inner_text("dialog")
         page.keyboard.press("Escape")
         assert page.locator("#rows button").evaluate("el => el === document.activeElement")
+        page.click("#home")
+        assert (
+            page.is_visible("#results")
+            and page.get_attribute("#mode-demo", "aria-pressed") == "true"
+        )
+        page.click('nav [data-view="findings"]')
+        assert page.input_value("#query") == "APP-DATA"
+        page.click('nav [data-view="proposals"]')
+        assert page.is_visible("#proposal") and page.is_enabled("#btn-pr")
+        page.click('nav [data-view="overview"]')
+        assert page.is_visible("#results")
         assert len(calls) == before
         page.click('nav [data-view="history"]')
         page.click("#records button")
@@ -713,3 +741,390 @@ def test_bundle_revalidates_proposal_context(cached_volume, change):
         _write_pr_bundle(Path("bundle"), report, report.patches, {})
     assert not Path("bundle").exists()
     assert client.post(PREVIEW, json={"scan_id": "cached", "export": True}).status_code == 422
+
+
+@pytest.fixture
+def stored_reports(token, tmp_path, monkeypatch):
+    """Synthetic observations persisted through the same lakehouse as CLI --data-dir."""
+    settings = cli._build_settings(data_dir=tmp_path / "saved")
+    start = datetime(2026, 7, 3, 12, 34, 56, tzinfo=UTC)
+
+    def report(scan_id, days, size):
+        at = start + timedelta(days=days)
+        inventory = [
+            ResourceFinding(
+                resource_id=f"stored-{i:02}",
+                name="<b>stored</b>" if i == 0 else None,
+                resource_type="ebs_snapshot" if i == size - 1 else "ebs_volume",
+                region="us-east-1",
+                state="available",
+                monthly_cost_usd=1 if i == size - 1 else 2,
+                estimated_monthly_savings_usd=0,
+                discovered_at=at,
+                metadata={"private": "fixture-only"},
+            )
+            for i in range(size)
+        ]
+        if size > 50:
+            inventory[-1].metadata["inventory_complete"] = False
+        findings, verdicts = WorkloadDetector().analyze_findings(inventory, {})
+        return ScanReport(
+            scan_id=scan_id,
+            account_mode="live",
+            started_at=at,
+            completed_at=at,
+            regions=["us-east-1"],
+            findings=findings,
+            verdicts=verdicts,
+        )
+
+    with FinOpsLakehouse(settings) as lake:
+        lake.ingest_report(report("empty", -2, 0))
+        lake.ingest_report(report("large", -1, 56))
+        lake.ingest_report(report("saved", 0, 3))
+        # A newer demo must never win latest, appear in history or resolve by ID.
+        lake.ingest_report(ScanReport(scan_id="demo-only", started_at=start + timedelta(days=1)))
+    monkeypatch.setenv("NERVSTACK_LIVE_REPORT_DIR", str(settings.data_dir))
+    return settings
+
+
+def test_stored_reports_read_only(stored_reports, token, monkeypatch):
+    db = stored_reports.duckdb_path
+    # The original CLI format predates scan-level completeness metadata.
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DROP TABLE scan_context")
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    unexpected = Mock(side_effect=AssertionError("Stored report performed work"))
+    monkeypatch.setattr(FinOpsLakehouse, "initialize_schema", unexpected)
+    monkeypatch.setattr(server, "_execute_scan", unexpected)
+    monkeypatch.setattr(server, "_preview_report", unexpected)
+    monkeypatch.setattr("boto3.session.Session.client", unexpected)
+    monkeypatch.setattr("botocore.client.BaseClient._make_api_call", unexpected)
+    connect = Mock(wraps=duckdb.connect)
+    monkeypatch.setattr(duckdb, "connect", connect)
+
+    with client_for(token) as client:
+        for url in (LIVE, LATEST, LIVE + "/scans/saved"):
+            assert client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
+            for query in ("demo=false", "demo=true", "data_dir=x", "limit=1&limit=2", "limit=0"):
+                assert client.get(url + "?" + query).status_code == 422
+            assert client.post(url, json={}).status_code == 405
+            assert client.delete(url).status_code == 405
+        assert client.get(LIVE + "?limit=21").status_code == 422
+        assert client.get(LATEST + "?limit=51").status_code == 422
+        assert client.get(LIVE + "/scans/bad$id").status_code == 422
+        with server._operation_lock:
+            assert client.get(LATEST).status_code == 409
+        connect.assert_not_called()
+        response = client.get(LATEST)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        data = response.json()
+        assert data["historical"] and not data["provider_evidence_refreshed"]
+        assert data["scan_id"] == "saved" and data["account_mode"] == "live"
+        assert datetime.fromisoformat(data["started_at"]) == datetime(
+            2026, 7, 3, 12, 34, 56, tzinfo=UTC
+        )
+        assert data["inventory_complete"] is data["lookback_days"] is None
+        assert "warnings" not in data and "fixture-only" not in response.text
+        assert data["finding_count"] == len(data["offenders"]) == 3
+        assert data["total_monthly_spend_usd"] == 5
+        assert data["evidence_counts"] == {
+            "protected": 1,
+            "insufficient": 2,
+            "observed": 0,
+            "unverified": 0,
+            "eligible": 0,
+        }
+        assert data["total_potential_savings_usd"] == data["patch_count"] == 0
+        assert all(
+            r["rationale"] and r["recommended_action"] == "no_action" for r in data["offenders"]
+        )
+        assert client.get(LATEST).json() == data
+        history = client.get(LIVE + "?limit=2").json()["scans"]
+        assert [s["scan_id"] for s in history] == ["large", "saved"]
+        assert all(s["account_mode"] == "live" for s in history)
+        assert client.get(LIVE + "/scans/demo-only").status_code == 404
+        assert client.get(SCANS + "?demo=false").status_code == 403
+        assert client.post(SCANS, json={"demo": False}).status_code == 403
+        assert client.post(PREVIEW, json={"demo": False, "scan_id": "saved"}).status_code == 403
+        assert client.post(PREVIEW, json={"scan_id": "saved"}).status_code == 404
+        assert not client.app.state.local.reports
+        with client.app.state.local.open_live_report() as reader:
+            assert reader._conn.execute("""
+                SELECT current_setting('access_mode'), current_setting('enable_external_access'),
+                    current_setting('temp_directory')
+            """).fetchone() == ("read_only", False, "")
+            with pytest.raises(duckdb.Error):
+                reader._conn.execute("CREATE TABLE forbidden(id INTEGER)")
+    assert all(call.kwargs["read_only"] for call in connect.call_args_list)
+    unexpected.assert_not_called()
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+    assert list(db.parent.iterdir()) == [db]
+    assert not Path("data").exists() and not Path("bundle").exists()
+
+
+def test_old_cli_inspection_preserves_original_database(stored_reports):
+    db = stored_reports.duckdb_path
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DROP TABLE scan_context")
+        conn.execute("ALTER TABLE verdicts DROP COLUMN evidence_status")
+    before = db.read_bytes(), db.stat().st_mtime_ns
+    result = CliRunner().invoke(
+        cli.app, ["report", "--data-dir", str(db.parent), "--scan-id", "saved", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["selected_scan"]["lookback_days"] is None
+    assert data["selected_scan"]["inventory_complete"] is None
+    assert data["selected_scan"]["unverified_count"] == 3
+    assert all(r["recommended_action"] == "no_action" for r in data["top_offenders"])
+    assert (db.read_bytes(), db.stat().st_mtime_ns) == before
+
+
+def test_stored_report_aggregates_and_isolation(stored_reports, token):
+    with FinOpsLakehouse(stored_reports) as lake:
+        # Even if stale persisted amounts are present, blocked rows must stay at zero.
+        lake._conn.execute("UPDATE scans SET total_potential_savings_usd = 100")
+        lake._conn.execute("UPDATE findings SET estimated_monthly_savings_usd = 1")
+    with client_for(token) as client:
+        assert client.get(SCANS).json()["scans"] == []
+        assert client.get(SCANS + "/saved").status_code == 404
+        large = client.get(LIVE + "/scans/large").json()
+        assert len(large["offenders"]) == 50 and large["finding_count"] == 56
+        assert all(r["evidence_status"] == "insufficient" for r in large["offenders"])
+        assert large["evidence_counts"]["insufficient"] == 55
+        assert large["evidence_counts"]["protected"] == 1
+        assert large["inventory_complete"] is False
+        assert large["total_monthly_spend_usd"] == 111
+        assert sum(s["resource_count"] for s in large["waste_by_service"]) == 56
+        assert large["total_potential_savings_usd"] == 0
+        assert all(r["estimated_monthly_savings_usd"] == 0 for r in large["offenders"])
+        assert all(s["total_potential_savings_usd"] == 0 for s in client.get(LIVE).json()["scans"])
+        assert len(client.get(LATEST + "?limit=1").json()["offenders"]) == 1
+        empty = client.get(LIVE + "/scans/empty").json()
+        assert empty["offenders"] == empty["waste_by_service"] == []
+        assert empty["finding_count"] == sum(empty["evidence_counts"].values()) == 0
+        assert empty["inventory_complete"] is None
+
+
+def test_recorded_proposals_are_counts_only(stored_reports, cached_volume, token, monkeypatch):
+    _, report = cached_volume
+    saved = report.model_copy(update={"scan_id": "live-gp3", "account_mode": "live"})
+    with FinOpsLakehouse(stored_reports) as lake:
+        lake.ingest_report(saved)
+    monkeypatch.setenv("NERVSTACK_API_ALLOW_LIVE", "true")
+    with client_for(token) as client:
+        response = client.get(LIVE + "/scans/live-gp3")
+        data = response.json()
+        assert data["patch_count"] == data["evidence_counts"]["eligible"] == 1
+        assert data["total_potential_savings_usd"] == 1.88
+        assert "patches" not in data and "unified_diff" not in response.text
+        assert data["inventory_complete"] is None
+        assert client.get(SCANS + "?demo=false").json()["scans"] == []
+        body = {"scan_id": "live-gp3", "demo": False, "export": True}
+        assert client.post(PREVIEW, json=body).status_code == 404
+        assert not Path("bundle").exists()
+
+
+def test_demo_only_database_never_falls_back_to_demo(stored_reports, token):
+    with duckdb.connect(str(stored_reports.duckdb_path)) as conn:
+        conn.execute("UPDATE scans SET account_mode = 'demo'")
+    with client_for(token) as client:
+        assert client.get(LIVE).json() == {"scans": []}
+        assert client.get(LATEST).status_code == 404
+        assert client.get(LIVE + "/scans/saved").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "absent",
+        "missing-db",
+        "shared",
+        "shared-db",
+        "link",
+        "hardlink",
+        "redirect",
+        "wal",
+        "overlap-data",
+        "overlap-workspace",
+        "overlap-export",
+        "blank",
+    ],
+)
+def test_unsafe_report_root(token, tmp_path, monkeypatch, bad):
+    root = tmp_path / "saved"
+    db = root / "nervstack.duckdb"
+    if bad != "absent":
+        root.mkdir(mode=0o700)
+        if bad != "missing-db":
+            db.touch(mode=0o600)
+    if bad in ("shared", "shared-db"):
+        if os.name != "posix":
+            pytest.skip("POSIX permission checks")
+        (root if bad == "shared" else db).chmod(0o755)
+    elif bad in ("link", "hardlink"):
+        other = db.rename(tmp_path / "original")
+        (db.symlink_to if bad == "link" else db.hardlink_to)(other)
+    elif bad == "redirect":
+        root.symlink_to(root.rename(tmp_path / "original"))
+    elif bad == "wal":
+        db.with_suffix(".duckdb.wal").touch()
+    elif bad.startswith("overlap"):
+        key = {"overlap-data": "DATA", "overlap-workspace": "TF", "overlap-export": "EXPORT"}[bad]
+        monkeypatch.setenv(f"NERVSTACK_{key}_DIR", str(root))
+    monkeypatch.setenv("NERVSTACK_LIVE_REPORT_DIR", "" if bad == "blank" else str(root))
+    connect = Mock()
+    monkeypatch.setattr(duckdb, "connect", connect)
+    with client_for(token) as client:
+        assert client.get(LATEST).status_code == 503
+    connect.assert_not_called()
+    if bad in ("absent", "missing-db"):
+        assert not db.exists()
+
+
+def test_report_rechecks_paths_and_rejects_incompatible_db(stored_reports, token):
+    db = stored_reports.duckdb_path
+    with client_for(token) as client:
+        original = db.rename(db.with_name("original"))
+        assert client.get(LATEST).status_code == 422 and not db.exists()
+        db.symlink_to(original)
+        assert client.get(LIVE).status_code == 422
+        db.unlink()
+        original.rename(db)
+        with duckdb.connect(str(db)) as conn:
+            conn.execute("ALTER TABLE verdicts DROP COLUMN evidence_status")
+        before = db.read_bytes()
+        for path in (LIVE, LATEST):
+            response = client.get(path)
+            assert response.status_code == 422
+            assert str(db) not in response.text
+        assert db.read_bytes() == before
+        db.write_bytes(b"invalid database")
+        assert client.get(LATEST).status_code == 422 and db.read_bytes() == b"invalid database"
+
+
+def test_stored_report_browser(stored_reports, token):
+    """Serve the dashboard and its authenticated GET responses entirely through TestClient."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    calls = []
+    errors = []
+
+    def respond(route):
+        request = route.request
+        path = request.url.removeprefix(URL)
+        assert path.startswith("/") and request.method == "GET"
+        if path.startswith("/api/"):
+            calls.append(path)
+            assert request.headers.get("authorization") == f"Bearer {token}"
+        response = client.get(path)
+        return route.fulfill(
+            status=response.status_code, body=response.content, headers=dict(response.headers)
+        )
+
+    with client_for(token) as client, playwright.sync_playwright() as driver:
+        browser = driver.chromium.launch(channel="chrome")
+        page = browser.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/*", respond)
+        page.goto(URL)
+        assert page.is_disabled("#mode-live")
+        page.fill("#token", token)
+        page.press("#token", "Enter")
+        page.click("#mode-live")
+        page.wait_for_selector("#results")
+        assert "No provider refresh" in page.inner_text("#stored")
+        assert "2026-07-03 12:34:56 UTC" in page.inner_text("#timing")
+        assert "completeness unavailable" in page.inner_text("#warning")
+        assert page.inner_text("#kpi-spend") == "$5.00"
+        assert "AWS billing for total account spend" in page.inner_text("#cost-scope")
+        assert page.inner_text("#kpi-savings") == "$0.00"
+        assert page.inner_text("#kpi-patches") == "0"
+        assert page.inner_text("#kpi-count") == "3"
+        assert page.inner_text("#legend button:has-text('Insufficient') strong") == "2"
+        assert page.inner_text("#legend button:has-text('Protected') strong") == "1"
+        assert "EBS snapshot" in page.inner_text("#services")
+        assert page.is_disabled("#btn-scan") and page.is_disabled("#btn-pr")
+        page.click("#scan-info")
+        assert "scan findings only" in page.inner_text("dialog")
+        assert "all scanned resources" not in page.inner_text("dialog")
+        assert "Unavailable" in page.inner_text("dialog") and "14 days" not in page.inner_text(
+            "body"
+        )
+        page.keyboard.press("Escape")
+        page.click("#top button >> nth=0")
+        assert "<b>stored</b>" in page.inner_text("dialog") and not page.locator("dialog b").count()
+        assert "Ownership" in page.inner_text("#details")
+        page.keyboard.press("Escape")
+        page.click('nav [data-view="proposals"]')
+        assert "Historical evidence only" in page.inner_text("#review")
+        assert not page.is_visible("#btn-pr") and not page.locator("pre").count()
+        page.click("#reload")
+        page.wait_for_selector("#results")
+        page.click('nav [data-view="history"]')
+        page.wait_for_selector("#records button")
+        page.click("#refresh")
+        page.wait_for_selector("#records button")
+        assert page.locator("#records button").count() == 3
+        assert "Modeled cost of findings/mo" in page.inner_text("#records")
+        page.locator("#records button").nth(1).click()
+        page.wait_for_selector("#results")
+        assert "Partial inventory" in page.inner_text("#warning")
+        assert page.inner_text("#kpi-count") == "56"
+        assert page.inner_text("#kpi-spend") == "$111.00"
+        page.click("#scan-info")
+        assert "Costs include all findings" in page.inner_text("dialog")
+        page.keyboard.press("Escape")
+        assert page.inner_text("#legend button:has-text('Insufficient') strong") == "55"
+        page.click('nav [data-view="findings"]')
+        assert page.locator("#rows tbody tr").count() == 50
+        page.click('nav [data-view="history"]')
+        page.locator("#records button").last.click()
+        page.wait_for_selector("#results")
+        assert page.inner_text("#kpi-count") == "0"
+        assert "No findings returned" in page.inner_text("#top")
+        page.click("#reload")
+        page.wait_for_selector("#results")
+        page.click('nav [data-view="findings"]')
+        page.fill("#query", "stored-02")
+        page.select_option("#sort", "name")
+        # Delay parsing after the response arrives, even if AbortController aborts the fetch.
+        page.evaluate("""() => {
+          const original = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await original(...args);
+            const data = await response.json();
+            response.json = () => new Promise(resolve => {
+              window.release = () => resolve(data);
+              document.body.dataset.delayed = "true";
+            });
+            return response;
+          };
+        }""")
+        page.click('nav [data-view="history"]')
+        page.wait_for_selector("body[data-delayed]")
+        page.press("#home", "Enter")
+        page.evaluate("() => { window.release(); delete document.body.dataset.delayed; }")
+        assert page.is_visible("#results") and not page.text_content("#records")
+        assert page.input_value("#query") == "stored-02"
+        page.click("#mode-demo")
+        assert page.is_enabled("#btn-scan") and page.is_disabled("#btn-pr")
+        assert not page.input_value("#query") and page.input_value("#sort") == "cost"
+        assert "stored-02" not in page.text_content("body")
+        for selector in ("#details", "#records", "#rows", "#warning", "#timing", "#review"):
+            assert not page.text_content(selector)
+
+        for reset in ("#mode-demo", "#session"):
+            page.click("#mode-live")
+            page.wait_for_selector("body[data-delayed]")
+            page.click(reset)
+            page.evaluate("() => { window.release(); delete document.body.dataset.delayed; }")
+            assert page.inner_text("#kpi-spend") == "—"
+            assert not page.text_content("#rows") and not page.text_content("#details")
+            assert page.get_attribute("#mode-demo", "aria-pressed") == "true"
+        assert not page.input_value("#token") and page.is_disabled("#mode-live")
+        assert calls[0] == "/api/session"
+        assert all(path.startswith(LIVE) for path in calls[1:])
+        assert not errors
+        browser.close()

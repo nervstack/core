@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
+import socket
+import sys
+import webbrowser
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from typing import Annotated
 
+import duckdb
 import typer
 from botocore.exceptions import BotoCoreError, ClientError
 from pydantic_settings import SettingsError
@@ -20,7 +27,8 @@ from rich.table import Table
 from rich.text import Text
 
 from nervstack import __version__
-from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress, exclusive_aws_access
+from nervstack import aws_runtime as aws
+from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
 from nervstack.config import Settings, get_settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
@@ -30,16 +38,29 @@ from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.scanners.base import (
     AsyncScanRunner,
     PricingCatalog,
-    create_boto_client,
     gather_scoped,
 )
-from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher
+from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher, telemetry_issue
 from nervstack.scanners.commitments import CommitmentAdvisor
 from nervstack.scanners.ec2_ebs import EC2EBSScanner
 from nervstack.scanners.network_s3 import NetworkS3Scanner
 from nervstack.scanners.rds import RDSScanner
-from nervstack.schemas import MetricSeries, ResourceFinding, ScanReport, TerraformPatch, utc_now
-from nervstack.storage.lakehouse import FinOpsLakehouse, validate_partitions, validate_storage
+from nervstack.schemas import (
+    MetricSeries,
+    ResourceFinding,
+    ResourceType,
+    ScanReport,
+    TerraformPatch,
+    utc_now,
+)
+from nervstack.storage.lakehouse import (
+    FinOpsLakehouse,
+    last_report,
+    managed_storage,
+    remember_report,
+    validate_partitions,
+    validate_storage,
+)
 
 app = typer.Typer(
     name="nervstack",
@@ -58,11 +79,24 @@ def _version(value: bool) -> None:
 
 @app.callback()
 def main_options(
+    ctx: typer.Context,
     version: Annotated[
         bool, typer.Option("--version", callback=_version, is_eager=True, help="Show version.")
     ] = False,
 ) -> None:
     """Global CLI options."""
+    if os.name == "posix" and ctx.invoked_subcommand in {
+        "start",
+        "serve",
+        "scan",
+        "patch",
+        "doctor",
+    }:
+        # Set the process mask once, before starting workers. DuckDB can create a new
+        # journal at any commit, including when the database itself already exists.
+        previous = os.umask(0o077)
+        os.umask(previous | 0o077)
+        ctx.call_on_close(lambda: os.umask(previous))
 
 
 def _build_settings(
@@ -74,13 +108,16 @@ def _build_settings(
     try:
         base = get_settings()
     except (ValueError, OSError, SettingsError) as exc:
-        typer.echo("Invalid NervStack settings.", err=True)
+        typer.echo(
+            "Invalid NervStack settings. Check regions, data paths and XDG_DATA_HOME.",
+            err=True,
+        )
         raise typer.Exit(code=1) from exc
     updates: dict[str, object] = {}
     if demo is not None:
         updates["demo_mode"] = demo
-    if regions:
-        updates["aws_regions"] = [r.strip() for r in regions.split(",") if r.strip()]
+    if regions is not None:
+        updates["aws_regions"] = [r.strip() for r in regions.split(",")]
     if lookback_days is not None:
         updates["lookback_days"] = lookback_days
     if data_dir is not None:
@@ -103,6 +140,10 @@ class ExportError(ValueError):
     """An artifact destination is unsafe or could not be written."""
 
 
+_COST_SCOPE = (
+    "Modeled costs cover scan findings only. The scanner excludes some resources, "
+    "including attached gp3 volumes. See AWS billing for total account spend."
+)
 _BUNDLE_FILES = ("patches.json", "remediation.patch", "PR_SUMMARY.md")
 
 
@@ -170,7 +211,9 @@ def _write_pr_bundle(
         "For review only. No source or infrastructure was changed. Savings are estimates.",
         "HCL syntax checks do not verify resource identity, provider behavior or safety.",
         "",
-        f"- **Estimated Monthly Spend:** ${report.total_monthly_spend_usd:,.2f}",
+        _COST_SCOPE,
+        "",
+        f"- **Modeled monthly cost of findings** ${report.total_monthly_spend_usd:,.2f}",
         f"- **Estimated Potential Savings:** ${report.total_potential_savings_usd:,.2f}/mo",
         f"- **Estimated Savings from Proposals:** ${total_patch_savings:,.2f}/mo "
         f"across {len(patches)} patch(es)",
@@ -229,25 +272,42 @@ def _validate_locations(settings: Settings, workspace: Path | None, output: Path
 async def _execute_scan(
     settings: Settings,
     tf_dir: Path | None,
+    *,
+    profile: str | None = None,
+    expected: aws.Identity | None = None,
+    managed: bool = False,
 ) -> tuple[ScanReport, dict[str, MetricSeries]]:
     _validate_locations(settings, tf_dir, None)
-    validate_partitions(settings.parquet_dir)
+    if not managed:
+        validate_partitions(settings.parquet_dir)
     policy = NervStackPolicy.load()
     engine = TerraformPatchEngine(tf_dir) if tf_dir else None
     blocks = engine.index_workspace() if engine else []
     started_at = utc_now()
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(16)}"
 
-    if not settings.aws_regions or len(set(settings.aws_regions)) != len(settings.aws_regions):
-        raise PathError("Choose at least one AWS region without duplicates.")
+    aws.validate_regions(settings.aws_regions)
+    scope: AbstractContextManager[object]
+    base = settings
+    account = "demo"
     if settings.demo_mode:
         from nervstack.demo.seed_moto import synthetic_aws
 
         scope = synthetic_aws(end_time=started_at)
     else:
-        scope = exclusive_aws_access()
+        scope = aws.live_access(profile, settings.aws_regions[0], expected)
 
-    with scope:
+    with scope as identity:
+        if managed:
+            if not settings.demo_mode:
+                if not isinstance(identity, aws.Identity):
+                    raise aws.ProviderError("AWS identity unavailable. Reconnect before scanning.")
+                account = identity.account
+            settings = managed_storage(base, account)
+            validate_partitions(settings.parquet_dir)
+            if settings.duckdb_path.exists():
+                with FinOpsLakehouse(settings, read_only=True):
+                    pass
         pricing = PricingCatalog(
             cache_path=settings.data_dir / "pricing_cache.json",
             enable_live_api=not settings.demo_mode,
@@ -263,6 +323,11 @@ async def _execute_scan(
                 ).scan_all_regions(),
             )
             raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
+            if len({f.resource_id for f in raw_findings}) != len(raw_findings):
+                raise aws.ProviderError(
+                    "Conflicting resource identifiers. Analyze one region at a time to avoid "
+                    "combining unrelated evidence."
+                )
             metrics = await CloudWatchMetricsFetcher(
                 runner=runner, settings=settings
             ).fetch_for_findings(
@@ -284,6 +349,25 @@ async def _execute_scan(
             verdicts,
             demo_mode=settings.demo_mode,
             primary_region=settings.aws_regions[0],
+        )
+        notes = aws.operation_notes()
+    partial = bool(runner.warnings) or any(
+        f.metadata.get("inventory_complete") is False
+        or f.metadata.get("enumeration_complete") is False
+        for f in classified_findings
+    )
+    gaps = sum(
+        telemetry_issue(f, metrics.get(f.resource_id), started_at, settings.lookback_days)
+        is not None
+        for f in classified_findings
+        if f.resource_type
+        in {ResourceType.EC2_INSTANCE, ResourceType.RDS_INSTANCE, ResourceType.NAT_GATEWAY}
+    )
+    for warning in runner.warnings:
+        notes.append(f"Incomplete inventory in {warning.scope}. Check IAM, network and throttling.")
+    if gaps:
+        notes.append(
+            f"{gaps} resources have telemetry gaps. Check CloudWatch access and resource age."
         )
     patches = (
         engine.generate_patches(classified_findings, verdicts, blocks=blocks, policy=policy)
@@ -307,22 +391,42 @@ async def _execute_scan(
         verdicts=verdicts,
         patches=patches,
         warnings=warnings,
+        lookback_days=settings.lookback_days,
+        inventory_complete=not partial,
+        telemetry_gaps=gaps,
+        collection_notes=notes,
     )
 
     with FinOpsLakehouse(settings=settings) as lake:
         lake.ingest_report(report, metrics, policy=policy)
         lake.export_parquet_lake(scan_id)
+    if managed:
+        remember_report(base, account)
 
     return report, metrics
 
 
-def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | None) -> ScanReport:
+DB_HELP = "Cannot open the report database. Close other writers and check database compatibility."
+PATH_HELP = "Choose a private directory you own (0700) without links or shared writable parents."
+
+
+def _run_cli_scan(
+    settings: Settings, tf_dir: Path | None, output_dir: Path | None, profile: str | None = None
+) -> ScanReport:
     if settings.demo_mode:
         console.print("[bold]Synthetic demo · offline AWS sandbox[/bold]")
+    else:
+        typer.echo("The AWS SDK may run your configured credential process. API charges may apply.")
     try:
         tf_dir = _terraform_dir(tf_dir, settings.demo_mode)
+        if settings.managed and output_dir is not None:
+            separate(directory(settings.data_dir), directory(output_dir))
         _validate_locations(settings, tf_dir, output_dir)
-        report, _ = asyncio.run(_execute_scan(settings=settings, tf_dir=tf_dir))
+        report, _ = asyncio.run(
+            _execute_scan(
+                settings=settings, tf_dir=tf_dir, profile=profile, managed=settings.managed
+            )
+        )
         rendered = {}
         if report.patches and tf_dir:
             engine = TerraformPatchEngine(tf_dir)
@@ -331,7 +435,14 @@ def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | No
             rendered = engine.preview_patched_files(report.patches)
         if output_dir is not None:
             _write_pr_bundle(output_dir, report, report.patches, rendered)
+    except duckdb.Error:
+        typer.echo(DB_HELP, err=True)
+        raise typer.Exit(1) from None
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        typer.echo("Analysis interrupted. Check saved history before retrying.", err=True)
+        raise typer.Exit(130) from None
     except (
+        aws.ProviderError,
         AWSReadOnlyViolation,
         AWSScanInProgress,
         TerraformPreviewError,
@@ -339,12 +450,25 @@ def _run_cli_scan(settings: Settings, tf_dir: Path | None, output_dir: Path | No
         PathError,
     ) as exc:
         typer.echo(str(exc), err=True)
+        if isinstance(exc, aws.ProviderError) and exc.guidance:
+            typer.echo(exc.guidance, err=True)
+        if isinstance(exc, PathError):
+            typer.echo(PATH_HELP, err=True)
         raise typer.Exit(code=1) from None
+    except OSError:
+        typer.echo("Cannot access local files. " + PATH_HELP, err=True)
+        raise typer.Exit(1) from None
+    except Exception:
+        typer.echo("Analysis failed unexpectedly. Check saved history before retrying.", err=True)
+        raise typer.Exit(1) from None
     return report
 
 
 @app.command()
 def scan(
+    profile: Annotated[
+        str | None, typer.Option("--profile", help="Existing trusted AWS profile.")
+    ] = None,
     demo: Annotated[
         bool,
         typer.Option("--demo", help="Run against synthetic data in an offline Moto sandbox."),
@@ -377,7 +501,7 @@ def scan(
         lookback_days=lookback_days,
         data_dir=data_dir,
     )
-    report = _run_cli_scan(settings, tf_dir, output_dir)
+    report = _run_cli_scan(settings, tf_dir, output_dir, profile)
 
     verdict_by_id = {v.resource_id: v for v in report.verdicts}
     table = Table(title=f"NervStack Scan Summary ({report.scan_id})")
@@ -386,7 +510,7 @@ def scan(
     table.add_column("Region")
     table.add_column("Pattern")
     table.add_column("Action")
-    table.add_column("Spend/mo", justify="right")
+    table.add_column("Cost/mo", justify="right")
     table.add_column("Savings/mo", justify="right", style="green")
 
     for finding in report.findings:
@@ -407,9 +531,10 @@ def scan(
         )
 
     console.print(table)
-    for warning in report.warnings:
-        if warning["scope"] not in {"policy_guardrail", "savings_plans"}:
-            console.print(f"Incomplete inventory in {warning['scope']}.", markup=False)
+    if report.inventory_complete is False:
+        typer.echo("Partial inventory. Modeled totals may be incomplete.")
+    for note in report.collection_notes:
+        typer.echo(note)
     for finding, verdict in zip(report.findings, report.verdicts, strict=True):
         console.print(
             f"{finding.name or finding.resource_id} [{verdict.evidence_status.value}] "
@@ -419,17 +544,22 @@ def scan(
         )
     console.print(
         Panel(
-            f"Monthly Spend: [bold]${report.total_monthly_spend_usd:,.2f}[/bold] | "
+            f"Modeled cost of findings [bold]${report.total_monthly_spend_usd:,.2f}/mo[/bold] | "
             f"Actionable Estimated Savings: [bold green]"
             f"${report.total_potential_savings_usd:,.2f}/mo[/bold green] | "
             f"Terraform Previews: [bold]{len(report.patches)}[/bold]",
             title="NervStack",
         )
     )
+    typer.echo(_COST_SCOPE)
 
 
 @app.command()
 def report(
+    account: Annotated[
+        str | None, typer.Option("--account", help="Saved 12-digit AWS account.")
+    ] = None,
+    demo: Annotated[bool, typer.Option("--demo", help="Select managed synthetic history.")] = False,
     scan_id: Annotated[
         str | None,
         typer.Option("--scan-id", help="Target scan ID (defaults to most recent scan)."),
@@ -447,31 +577,60 @@ def report(
         typer.Option("--json", help="Emit structured JSON output instead of Rich tables."),
     ] = False,
 ) -> None:
-    """Query DuckDB for observed costs, evidence and reviewable savings estimates."""
+    """Show modeled costs of scan findings, evidence and reviewable savings estimates."""
     settings = _build_settings(data_dir=data_dir)
     try:
-        with FinOpsLakehouse(settings=settings) as lake:
+        managed = settings.managed
+        if (demo and account) or (not managed and (demo or account)):
+            raise PathError("Choose only one of --account, --demo or explicit storage.")
+        if managed:
+            selection = "demo" if demo else account or last_report(settings)
+            settings = managed_storage(settings, selection)
+            settings.demo_mode = selection == "demo"
+            if not settings.duckdb_path.exists():
+                raise PathError("No report saved here. Run an analysis or select another account.")
+            if not as_json:
+                typer.echo(f"Stored results · {selection} · {settings.data_dir}")
+        with FinOpsLakehouse(settings=settings, read_only=True, legacy_cli=not managed) as lake:
             by_service = lake.get_waste_summary_by_service(scan_id=scan_id)
             offenders = lake.get_top_offenders(scan_id=scan_id, limit=limit)
             trend = lake.get_scan_trend(limit=15)
-    except (OSError, ValueError) as exc:
-        typer.echo("Cannot read the selected report or storage directory.", err=True)
+            selected = lake.get_scan_trend(limit=1, scan_id=scan_id) if scan_id else trend[-1:]
+            if scan_id and not selected:
+                raise PathError("No matching scan. Check the selected account and scan ID.")
+    except PathError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except (OSError, ValueError, duckdb.Error) as exc:
+        typer.echo(DB_HELP, err=True)
         raise typer.Exit(code=1) from exc
 
     if as_json:
         payload = {
+            "cost_scope": _COST_SCOPE,
             "waste_by_service": by_service,
             "top_offenders": offenders,
             "scan_trend": trend,
+            "selected_scan": selected[0] if selected else None,
         }
         typer.echo(json.dumps(payload, indent=2))
         return
 
-    svc_table = Table(title="Spend & Actionable Estimates by Service")
+    if selected:
+        record = selected[0]
+        typer.echo(f"Stored {record['account_mode']} evidence from {record['started_at']}")
+        if record["inventory_complete"] is False:
+            typer.echo("Partial inventory. Modeled totals may be incomplete.")
+        elif record["inventory_complete"] is None:
+            typer.echo("Inventory completeness unavailable for this report.")
+        for note in record["collection_notes"] or []:
+            typer.echo(note)
+    typer.echo(_COST_SCOPE)
+    svc_table = Table(title="Modeled Costs and Actionable Savings by Resource Type")
     svc_table.add_column("Cloud")
     svc_table.add_column("Resource Type")
     svc_table.add_column("Count", justify="right")
-    svc_table.add_column("Monthly Spend", justify="right")
+    svc_table.add_column("Cost/mo", justify="right")
     svc_table.add_column("Potential Savings", justify="right", style="green")
     for row in by_service:
         svc_table.add_row(
@@ -483,7 +642,7 @@ def report(
         )
     console.print(svc_table)
 
-    off_table = Table(title=f"Top {limit} Cost Observations")
+    off_table = Table(title=f"Top {limit} Findings by Estimated Savings")
     off_table.add_column("Resource")
     off_table.add_column("Region")
     off_table.add_column("Pattern")
@@ -508,6 +667,7 @@ def report(
 
 @app.command()
 def patch(
+    profile: Annotated[str | None, typer.Option("--profile")] = None,
     demo: Annotated[
         bool,
         typer.Option("--demo", help="Run against synthetic data in an offline Moto sandbox."),
@@ -525,7 +685,7 @@ def patch(
     settings = _build_settings(demo=demo)
     if demo and "lookback_days" not in settings.model_fields_set:
         settings.lookback_days = 14
-    report = _run_cli_scan(settings, tf_dir, output_dir)
+    report = _run_cli_scan(settings, tf_dir, output_dir, profile)
     if not report.patches:
         typer.echo("No eligible Terraform proposals. See the scan report for evidence limitations.")
     for patch in report.patches:
@@ -568,6 +728,7 @@ def export_ddl(
 
 @app.command()
 def doctor(
+    profile: Annotated[str | None, typer.Option("--profile")] = None,
     demo: Annotated[bool, typer.Option("--demo")] = False,
     tf_dir: Annotated[Path | None, typer.Option("--tf-dir")] = None,
     data_dir: Annotated[Path | None, typer.Option("--data-dir")] = None,
@@ -577,6 +738,12 @@ def doctor(
     settings = _build_settings(demo=demo, data_dir=data_dir)
     checks: list[dict[str, str]] = []
     try:
+        if settings.managed:
+            settings = (
+                managed_storage(settings, "demo")
+                if demo
+                else settings.at_directory(settings.data_dir / "diagnostics")
+            )
         tf_dir = _terraform_dir(tf_dir, demo)
         _validate_locations(settings, tf_dir, None)
         blocks = TerraformPatchEngine(tf_dir).index_workspace() if tf_dir else []
@@ -587,8 +754,14 @@ def doctor(
                 "detail": f"{len(blocks)} block(s) in {tf_dir}",
             }
         )
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
-        checks.append({"check": "terraform_ast", "status": "fail", "detail": str(exc)})
+    except (OSError, RuntimeError, ValueError, KeyError):
+        checks.append(
+            {
+                "check": "terraform_ast",
+                "status": "fail",
+                "detail": "Check workspace syntax and paths. " + PATH_HELP,
+            }
+        )
     if checks[-1]["status"] != "fail":
         try:
             with FinOpsLakehouse(settings=settings):
@@ -599,8 +772,8 @@ def doctor(
                         "detail": str(settings.duckdb_path),
                     }
                 )
-        except (OSError, RuntimeError, ValueError) as exc:
-            checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": str(exc)})
+        except (OSError, RuntimeError, ValueError, duckdb.Error):
+            checks.append({"check": "duckdb_lakehouse", "status": "fail", "detail": DB_HELP})
     if checks[-1]["status"] == "fail":
         if as_json:
             typer.echo(json.dumps({"checks": checks}, indent=2))
@@ -617,18 +790,20 @@ def doctor(
         )
     else:
         try:
-            with exclusive_aws_access():
-                sts = create_boto_client("sts", settings.aws_regions[0])
-                ident = sts.get_caller_identity()  # type: ignore[attr-defined]
+            aws.validate_regions(settings.aws_regions)
+            with aws.live_access(profile, settings.aws_regions[0]) as identity:
+                account = identity.account
             checks.append(
                 {
                     "check": "aws_identity",
                     "status": "ok",
-                    "detail": f"Account {ident.get('Account')}",
+                    "detail": f"Account {account}",
                 }
             )
-        except (AWSReadOnlyViolation, AWSScanInProgress) as exc:
+        except (aws.ProviderError, AWSReadOnlyViolation, AWSScanInProgress) as exc:
             typer.echo(str(exc), err=True)
+            if isinstance(exc, aws.ProviderError) and exc.guidance:
+                typer.echo(exc.guidance, err=True)
             raise typer.Exit(code=1) from None
         except (BotoCoreError, ClientError, OSError) as exc:
             checks.append({"check": "aws_identity", "status": "warn", "detail": type(exc).__name__})
@@ -665,6 +840,104 @@ def policy_check(
     tbl.add_row("Max Cost / Patch", f"${pol.blast_radius.max_monthly_cost_usd_per_patch:.2f}/mo")
     tbl.add_row("Max Patches / Run", str(pol.blast_radius.max_patches_per_run))
     console.print(tbl)
+
+
+@app.command()
+def storage() -> None:
+    """Show the active data root without opening a database or contacting AWS."""
+    settings = _build_settings()
+    try:
+        root, _, _ = validate_storage(settings)
+        typer.echo(f"Data root: {root}")
+        if settings.managed:
+            typer.echo("Synthetic: demo/   AWS: accounts/<account-id>/")
+    except PathError:
+        typer.echo(PATH_HELP, err=True)
+        raise typer.Exit(1) from None
+
+
+def _show_token(value: str) -> None:
+    # Keep the launch secret out of redirected stdout/stderr, logs and child environments.
+    try:
+        with open("CONOUT$" if os.name == "nt" else "/dev/tty", "w", encoding="utf-8") as terminal:
+            terminal.write(f"Local dashboard token (paste once to unlock)\n{value}\n")
+    except OSError:
+        typer.echo("Use an interactive terminal or set a private NERVSTACK_API_TOKEN.", err=True)
+        raise typer.Exit(1) from None
+
+
+def _open_dashboard(url: str) -> None:
+    try:
+        if webbrowser.open(url):
+            return
+    except (OSError, webbrowser.Error):
+        pass
+    typer.echo("Browser unavailable. Open the local address above.")
+
+
+@app.command()
+def start(
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8000,
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
+) -> None:
+    """Open the authenticated local dashboard with guided AWS setup."""
+    import uvicorn
+
+    from nervstack.api.server import create_app
+
+    generated = None if "NERVSTACK_API_TOKEN" in os.environ else secrets.token_urlsafe(32)
+    api = create_app(port, guided=True, session_token=generated)
+    if api.state.local is None:
+        typer.echo(
+            "Check API token and directory settings, including XDG_DATA_HOME. " + PATH_HELP,
+            err=True,
+        )
+        raise typer.Exit(1)
+    root = api.state.local.base.data_dir
+    try:
+        make_directory(root)
+        directory(root, required=True, private=True)
+    except (OSError, PathError):
+        typer.echo(PATH_HELP, err=True)
+        raise typer.Exit(1) from None
+
+    host = "127.0.0.1"
+    url = f"http://{host}:{port}/"
+    try:
+        # Use the platform's TCP restart behavior without allowing port sharing.
+        listener = socket.create_server((host, port), reuse_port=False)
+    except OSError:
+        typer.echo(f"Local port {port} unavailable. Choose another with --port.", err=True)
+        raise typer.Exit(1) from None
+    with listener:
+        typer.echo(f"Data root: {root}\nOpen {url}")
+        if generated:
+            _show_token(generated)
+        else:
+            typer.echo("Unlock with your configured NERVSTACK_API_TOKEN.")
+        if not no_browser and (
+            sys.platform in {"darwin", "win32"}
+            or os.getenv("DISPLAY")
+            or os.getenv("WAYLAND_DISPLAY")
+        ):
+            Thread(target=_open_dashboard, args=(url,), daemon=True).start()
+        config = uvicorn.Config(
+            api,
+            host=host,
+            port=port,
+            workers=1,
+            proxy_headers=False,
+            access_log=False,
+            ws="none",
+            server_header=False,
+        )
+        try:
+            uvicorn.Server(config).run(sockets=[listener])
+        except OSError:
+            typer.echo(
+                "Local dashboard startup failed. Check the port and local permissions.", err=True
+            )
+            raise typer.Exit(1) from None
 
 
 @app.command()

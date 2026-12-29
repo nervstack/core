@@ -111,7 +111,12 @@ def paginate_sync(
     else:
         pages = [getattr(client, operation_name)(**kwargs)]
     incomplete = True
-    for page in pages:
+    for number, page in enumerate(pages, 1):
+        if number >= aws_runtime.MAX_PAGES and any(
+            page.get(key)
+            for key in ("NextMarker", "Marker", "NextToken", "ContinuationToken", "IsTruncated")
+        ):
+            raise aws_runtime.ProviderError("Inventory page limit reached. Select fewer regions.")
         items = page.get(result_key)
         if require_complete:
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
@@ -125,6 +130,8 @@ def paginate_sync(
                 page.get(k) for k in ("NextMarker", "NextToken", "ContinuationToken", "IsTruncated")
             )
         yield from items or []
+        if number >= aws_runtime.MAX_PAGES:
+            break
     if require_complete and incomplete:
         raise ValueError("Inventory pagination ended prematurely.")
 
@@ -334,7 +341,7 @@ async def gather_scoped(*coros: Coroutine[Any, Any, T]) -> list[T]:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         # A concurrent regional failure must not turn a policy denial into a warning.
         if isinstance(error, Exception) and not isinstance(error, AWSReadOnlyViolation):
-            for fatal in (AWSReadOnlyViolation, PathError):
+            for fatal in (AWSReadOnlyViolation, aws_runtime.ProviderError, PathError):
                 for outcome in outcomes:
                     if isinstance(outcome, fatal):
                         raise outcome from None

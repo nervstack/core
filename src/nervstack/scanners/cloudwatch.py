@@ -13,6 +13,7 @@ from typing import Any, TypeVar
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
+from nervstack.aws_runtime import MAX_PAGES
 from nervstack.config import Settings, get_settings
 from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
 from nervstack.schemas import MetricSeries, ResourceFinding, ResourceType
@@ -235,6 +236,9 @@ class CloudWatchMetricsFetcher:
         batch_issue = None
         try:
             while True:
+                if len(tokens) >= MAX_PAGES:
+                    batch_issue = "CloudWatch page limit reached. Choose a shorter window."
+                    break
                 request: dict[str, Any] = {
                     "MetricDataQueries": queries,
                     "StartTime": start_time,

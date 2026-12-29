@@ -76,7 +76,13 @@ class LocalAccess:
         ):
             return _error(401, "Bearer authentication required.")
         options = request.query_params
-        allowed = {"limit", "demo"} if request.method == "GET" else set()
+        allowed = set()
+        if request.method == "GET":
+            path = request.scope["path"]
+            if path.startswith("/api/scans"):
+                allowed.update({"demo", "limit"})
+            elif path == "/api/aws/history" or path.startswith("/api/live-reports"):
+                allowed.add("limit")
         if (
             set(options) - allowed
             or len(options.multi_items()) != len(options)

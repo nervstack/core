@@ -12,6 +12,10 @@ from nervstack.schemas import ResourceFinding, ResourceType
 def isolated_operator(tmp_path, monkeypatch):
     """Never use operator AWS settings, policy, .env or storage while testing."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     for key in list(os.environ):
         if key.startswith(("AWS_", "NERVSTACK_")):
             monkeypatch.delenv(key)

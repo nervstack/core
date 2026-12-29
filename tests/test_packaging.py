@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from nervstack import cli
 from nervstack.api.server import app as api
 from nervstack.cli import app
-from nervstack.config import Settings
+from nervstack.config import Settings, application_dir
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.policy import NervStackPolicy
 
@@ -37,7 +37,7 @@ def test_settings_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     Path(".env").write_text("NERVSTACK_MAX_WORKER_THREADS=4\n", encoding="utf-8")
     settings = Settings()
     assert (settings.max_concurrency, settings.max_worker_threads) == (3, 4)
-    assert settings.data_dir == Path("data/nervstack")
+    assert settings.data_dir == application_dir() and settings.data_dir.is_absolute()
     assert settings.duckdb_path == settings.data_dir / "nervstack.duckdb"
     assert settings.parquet_dir == settings.data_dir / "lake"
 
@@ -96,7 +96,9 @@ def test_demo_outside_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def test_version_is_offline(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     unexpected = Mock(side_effect=AssertionError("Version should not initialize a scan"))
-    for name in ("get_settings", "create_boto_client", "FinOpsLakehouse"):
+    monkeypatch.setattr(cli.aws, "create_boto_client", unexpected)
+    monkeypatch.setattr(cli.aws, "live_access", unexpected)
+    for name in ("get_settings", "FinOpsLakehouse"):
         monkeypatch.setattr(cli, name, unexpected)
     result = CliRunner().invoke(app, ["--version"])
     assert result.exit_code == 0

@@ -57,10 +57,12 @@ class NetworkS3Scanner(BaseScanner):
     async def scan_all_regions(self, regions: list[str] | None = None) -> list[ResourceFinding]:
         """Scan regional network resources plus a single deduplicated global S3 pass."""
         target_regions = regions or self.settings.aws_regions
-        regional_tasks = [self.scan_region(region) for region in target_regions]
+        regional_tasks = self.runner.gather_tolerant(
+            [(f"network:{region}", self.scan_region(region)) for region in target_regions]
+        )
         s3_task = self.runner.run_blocking(self._fetch_s3_multipart_waste, set(target_regions))
 
-        results = await gather_scoped(*regional_tasks, s3_task)
+        results = await gather_scoped(regional_tasks, s3_task)
         return [finding for batch in results for finding in batch]
 
     def _fetch_nat_gateways(self, client: BaseClient, region: str) -> list[ResourceFinding]:

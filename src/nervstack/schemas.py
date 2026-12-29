@@ -212,15 +212,17 @@ class ScanReport(StrictSchema):
     verdicts: list[MLVerdict] = Field(default_factory=list)
     patches: list[TerraformPatch] = Field(default_factory=list)
     warnings: list[dict[str, str]] = Field(default_factory=list)
+    lookback_days: int | None = Field(default=None, ge=7, le=90)
+    inventory_complete: bool | None = None
+    telemetry_gaps: int | None = Field(default=None, ge=0)
+    collection_notes: list[str] = Field(default_factory=list)
 
     @computed_field
-    @property
     def total_monthly_spend_usd(self) -> float:
         """Sum of monthly spend across all discovered resources."""
         return round(sum(f.monthly_cost_usd for f in self.findings), 2)
 
     @computed_field
-    @property
     def total_potential_savings_usd(self) -> float:
         """Exclude stale estimates on unsupported or unverified actions."""
         from nervstack.policy import actionable_savings

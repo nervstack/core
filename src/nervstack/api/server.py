@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -10,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal
 
+import duckdb
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -17,15 +20,28 @@ from pydantic import ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import SettingsError
 
 from nervstack import __version__
+from nervstack import aws_runtime as aws
 from nervstack.api.access import LocalAccess, valid_token
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
-from nervstack.cli import ExportError, _execute_scan, _export_directory, _write_pr_bundle
-from nervstack.config import Settings
+from nervstack.cli import (
+    DB_HELP,
+    PATH_HELP,
+    ExportError,
+    _execute_scan,
+    _export_directory,
+    _write_pr_bundle,
+)
+from nervstack.config import Settings, application_dir
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.paths import PathError, directory, separate
 from nervstack.schemas import ScanReport, StrictSchema, utc_now
-from nervstack.storage.lakehouse import FinOpsLakehouse, validate_storage
+from nervstack.storage.lakehouse import (
+    FinOpsLakehouse,
+    managed_storage,
+    validate_report_directory,
+    validate_storage,
+)
 
 _DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard"
 _CACHE_LIMIT = 16
@@ -36,8 +52,30 @@ _operation_lock = Lock()
 class APISettings(Settings):
     api_token: SecretStr | None = Field(default=None, repr=False, exclude=True)
     api_allow_live: bool = False
+    live_report_dir: Path | None = None
     tf_dir: Path | None = None
-    export_dir: Path = Path("nervstack_pr_dry_run_bundle")
+    export_dir: Path = Field(
+        default_factory=lambda: application_dir().with_name("nervstack-bundles")
+    )
+
+    def __init__(self, **values: Any) -> None:
+        values["_env_file"] = None
+        super().__init__(**values)
+
+    @field_validator("live_report_dir", mode="before")
+    @classmethod
+    def explicit_report_dir(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("Specify a report directory or unset the option.")
+        return value
+
+
+@dataclass
+class Connection:
+    profile: str | None
+    identity: aws.Identity
+    key: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
+    ticket: str | None = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
 
 
 @dataclass
@@ -46,6 +84,10 @@ class LocalAPI:
     export: Path
     workspace_id: tuple[int, int]
     storage: dict[bool, Settings]
+    live_report: Settings | None
+    base: Settings
+    guided: bool = False
+    connection: Connection | None = None
     reports: dict[tuple[bool, str], ScanReport] = field(default_factory=dict)
 
     @classmethod
@@ -60,6 +102,19 @@ class LocalAPI:
         separate(workspace, root)
         separate(workspace, export)
         separate(root, export)
+        live_report = None
+        if config.live_report_dir is not None:
+            db_file = validate_report_directory(config.live_report_dir)
+            for other in (workspace, root, export):
+                separate(db_file.parent, other)
+            live_report = base.model_copy(
+                update={
+                    "demo_mode": False,
+                    "data_dir": db_file.parent,
+                    "duckdb_path": db_file,
+                    "parquet_dir": db_file.parent / "lake",
+                }
+            )
         info = workspace.stat()
         identity = (info.st_dev, info.st_ino)
         key = hashlib.sha256(f"{workspace}:{identity}".encode()).hexdigest()[:32]
@@ -76,7 +131,23 @@ class LocalAPI:
             )
             validate_storage(settings)
             storage[demo] = settings
-        return cls(workspace, export, identity, storage)
+        return cls(workspace, export, identity, storage, live_report, base.at_directory(root))
+
+    def require_guided(self) -> None:
+        if not self.guided:
+            raise HTTPException(403, "Use nervstack start for guided AWS access.")
+
+    def connected(self, request: Request) -> Connection:
+        self.require_guided()
+        connection = self.connection
+        if not connection or request.headers.getlist("x-nervstack-connection") != [connection.key]:
+            raise HTTPException(403, "Connect AWS again before accessing account data.")
+        return connection
+
+    def open_live_report(self) -> FinOpsLakehouse:
+        if self.live_report is None:
+            raise HTTPException(403, "Stored live reports are disabled.")
+        return FinOpsLakehouse(self.live_report, read_only=True)
 
     def settings(self, demo: bool) -> Settings:
         if demo not in self.storage:
@@ -128,6 +199,125 @@ class PatchPreviewRequest(StrictSchema):
     scan_id: ScanID
     demo: bool = True
     export: bool = False
+
+
+class ConnectRequest(StrictSchema):
+    model_config = ConfigDict(strict=True)
+    profile: str | None = Field(pattern=f"^{aws.PROFILE_PATTERN}$")
+    confirm: bool
+
+
+class AnalysisRequest(StrictSchema):
+    model_config = ConfigDict(strict=True)
+    ticket: str = Field(min_length=32, max_length=32)
+    regions: list[Region] = Field(min_length=1, max_length=32)
+    lookback_days: int = Field(ge=7, le=90)
+    confirm: bool
+
+
+@router.get("/api/session")
+def session_info(local: Local) -> dict[str, Any]:
+    info: dict[str, Any] = {"guided": local.guided, "external": local.live_report is not None}
+    if local.guided:
+        info["regions"] = aws.supported_regions()
+        try:
+            info["profiles"] = aws.profile_names()
+        except aws.ProviderError as exc:
+            info["profile_error"] = str(exc)
+            info["profile_guidance"] = exc.guidance
+    return info
+
+
+async def _new_connection(local: Local) -> LocalAPI:
+    # Revoke the previous selection before validating a replacement profile.
+    local.require_guided()
+    local.connection = None
+    return local
+
+
+@router.post("/api/aws/connect")
+def connect_aws(
+    req: ConnectRequest, local: Annotated[LocalAPI, Depends(_new_connection)]
+) -> dict[str, Any]:
+    if not req.confirm:
+        raise HTTPException(403, "Confirm the AWS identity check.")
+    with aws.live_access(req.profile, "us-east-1") as identity:
+        connection = Connection(req.profile, identity)
+    local.connection = connection
+    return {
+        "account": identity.account,
+        "principal": identity.principal,
+        "connection": connection.key,
+        "ticket": connection.ticket,
+    }
+
+
+@router.post("/api/aws/analyses")
+def analyze_aws(req: AnalysisRequest, request: Request, local: Local) -> dict[str, Any]:
+    connection = local.connected(request)
+    if not req.confirm:
+        raise HTTPException(403, "Confirm the AWS scope before running analysis.")
+    aws.validate_regions(req.regions)
+    if connection.ticket is None or req.ticket != connection.ticket:
+        raise HTTPException(409, "Analysis already submitted. Check history before retrying.")
+    connection.ticket = None
+    settings = local.base.model_copy(
+        update={
+            "demo_mode": False,
+            "aws_regions": req.regions,
+            "lookback_days": req.lookback_days,
+        }
+    )
+    # Run the existing async pipeline off the ASGI event loop. No workspace or preview cache.
+    try:
+        report, _ = asyncio.run(
+            _execute_scan(
+                settings,
+                None,
+                profile=connection.profile,
+                expected=connection.identity,
+                managed=True,
+            )
+        )
+    except aws.AuthenticationError:
+        local.connection = None
+        raise
+    detail = _account_report(local, connection, report.scan_id)
+    connection.ticket = secrets.token_urlsafe(24)
+    return {
+        **detail,
+        "ticket": connection.ticket,
+        "historical": False,
+        "provider_evidence_refreshed": True,
+    }
+
+
+def _account_report(local: Local, connection: Connection, scan_id: str) -> dict[str, Any]:
+    settings = managed_storage(local.base, connection.identity.account)
+    if settings.duckdb_path.exists():
+        with FinOpsLakehouse(settings, read_only=True) as lake:
+            detail = lake.get_live_report(scan_id, 50)
+            if detail is not None:
+                return {**detail, "account": connection.identity.account}
+    raise HTTPException(404, "No saved analysis for this account.")
+
+
+@router.get("/api/aws/history")
+def account_history(
+    request: Request, local: Local, limit: int = Query(default=20, ge=1, le=20)
+) -> dict[str, Any]:
+    connection = local.connected(request)
+    settings = managed_storage(local.base, connection.identity.account)
+    scans = []
+    if settings.duckdb_path.exists():
+        with FinOpsLakehouse(settings, read_only=True) as lake:
+            scans = lake.get_scan_trend(limit=limit, account_mode="live")
+    return {"account": connection.identity.account, "scans": scans}
+
+
+@router.get("/api/aws/history/{scan_id}")
+def account_detail(scan_id: ScanID, request: Request, local: Local) -> dict[str, Any]:
+    return _account_report(local, local.connected(request), scan_id)
 
 
 @router.get("/health")
@@ -246,6 +436,26 @@ async def get_scan_detail(
         }
 
 
+@router.get("/api/live-reports")
+def live_report_history(
+    local: Local, limit: int = Query(default=20, ge=1, le=20)
+) -> dict[str, Any]:
+    with local.open_live_report() as lake:
+        return {"scans": lake.get_scan_trend(limit=limit, account_mode="live")}
+
+
+@router.get("/api/live-reports/latest")
+@router.get("/api/live-reports/scans/{scan_id}")
+def live_report_detail(
+    local: Local, scan_id: ScanID | None = None, limit: int = Query(default=50, ge=1, le=50)
+) -> dict[str, Any]:
+    with local.open_live_report() as lake:
+        report = lake.get_live_report(scan_id, limit)
+        if report is None:
+            raise HTTPException(404, "Stored live scan not found.")
+        return report
+
+
 @router.post("/api/patches/preview")
 async def preview_patches(req: PatchPreviewRequest, local: Local) -> dict[str, Any]:
     settings = local.settings(req.demo)
@@ -269,6 +479,12 @@ async def preview_patches(req: PatchPreviewRequest, local: Local) -> dict[str, A
 
 
 async def operation_error(request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, aws.ProviderError):
+        return JSONResponse({"detail": str(exc), "guidance": exc.guidance}, status_code=exc.status)
+    if isinstance(exc, duckdb.Error):
+        return JSONResponse({"detail": DB_HELP}, status_code=422)
+    if isinstance(exc, PathError):
+        return JSONResponse({"detail": str(exc) + " " + PATH_HELP}, status_code=422)
     if isinstance(exc, (AWSReadOnlyViolation, AWSScanInProgress)):
         status = 403 if isinstance(exc, AWSReadOnlyViolation) else 409
         return JSONResponse({"detail": str(exc)}, status_code=status)
@@ -277,7 +493,9 @@ async def operation_error(request: Request, exc: Exception) -> JSONResponse:
     )
 
 
-def create_app(port: int = 8000) -> FastAPI:
+def create_app(
+    port: int = 8000, *, guided: bool = False, session_token: str | None = None
+) -> FastAPI:
     application = FastAPI(
         title="NervStack API",
         version=__version__,
@@ -289,9 +507,12 @@ def create_app(port: int = 8000) -> FastAPI:
     token = None
     application.state.local = None
     try:
-        config = APISettings(_env_file=None)
+        config = APISettings()
+        if session_token is not None:
+            config.api_token = SecretStr(session_token)
         if valid_token(config.api_token):
             application.state.local = LocalAPI.configure(config)
+            application.state.local.guided = guided
             token = config.api_token
     except (ValueError, OSError, SettingsError):
         # The launcher refuses startup. Direct ASGI use remains closed on every API route.
@@ -299,6 +520,8 @@ def create_app(port: int = 8000) -> FastAPI:
     application.add_middleware(LocalAccess, port=port, token=token)
     for error in (
         RequestValidationError,
+        aws.ProviderError,
+        duckdb.Error,
         TerraformPreviewError,
         ExportError,
         PathError,

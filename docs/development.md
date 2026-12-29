@@ -24,7 +24,8 @@ to `nervstack`. There is no alias. Old editable installs can leave an
 obsolete command and metadata pointing at the same checkout. Check
 `python -m pip list --editable` and `command -v nervstack`. Update Python
 callers to use `nervstack.policy.NervStackPolicy` in place of `ReaperPolicy`.
-Use `nervstack serve` for the dashboard. The health service ID is
+Use `nervstack start` for guided setup or `nervstack serve` for the
+advanced API. The health service ID is
 `nervstack`. Local containers now run as `nervstack` in `/home/nervstack`.
 
 Before starting a scan or opening the dashboard, back up your workspace
@@ -41,17 +42,25 @@ and review these settings.
   `nervstack policy-check --policy .cloudreaper.yaml --json` when migrating.
   Both `ReaperIgnore` and `NervStackIgnore` remain effective with custom rules.
   The default production policy blocks every change action.
-- **History.** Defaults now live under `data/nervstack/` with
-  `nervstack.duckdb`, `lake/` and `pricing_cache.json`. Opening a database adds
-  `verdicts.evidence_status` if missing. Old rows remain intact. Reports label
-  them `unverified` and suppress actions, savings and proposals. Existing
-  Parquet files and bundles retain their original contents until replaced.
-  The old `data/cloudreaper.duckdb`, `data/lake/` and
-  `data/pricing_cache.json` stay in place. For historical reports, close
-  all writers and copy a cleanly closed database to a fresh directory as
-  `nervstack.duckdb`. Run `nervstack report --data-dir PATH --json` there.
-  Keep archived Parquet and cache files separate from new scans.
-- **Overrides and exports.** `NERVSTACK_DATA_DIR` relocates all three paths.
+- **Storage.** `nervstack storage` prints the active root. Linux uses
+  `$XDG_DATA_HOME/nervstack` or `~/.local/share/nervstack`, macOS uses
+  `~/Library/Application Support/nervstack` and Windows uses
+  `%LOCALAPPDATA%\nervstack`. Managed CLI scans use `demo/` or
+  `accounts/<account-id>/` with separate DuckDB, lake and pricing data.
+  Guided scans share the latter. `last-report` selects the CLI default.
+  Use private operator-owned paths without links or shared writable parents.
+  New POSIX directories use 0700 and private files use 0600.
+- **History.** Existing `data/nervstack/` and CloudReaper files stay in place.
+  Close writers and use `nervstack report --data-dir PATH --json` on a
+  private CLI directory containing `nervstack.duckdb`. This reads older
+  verdicts without evidence status as unverified and suppresses actions,
+  savings and proposals. New writes add the optional `scan_context` table.
+  Historical windows and completeness remain unknown when absent.
+  `report --json` includes a `cost_scope` explanation. Existing spend fields
+  retain their names and sum modeled finding costs within each scan or group.
+- **Overrides and exports.** CLI `--data-dir` or `NERVSTACK_DATA_DIR` selects
+  the original direct layout. Use separate directories for each account and
+  mode. For the API, `NERVSTACK_DATA_DIR` sets the root for partitions.
   Custom `NERVSTACK_DUCKDB_PATH` and `NERVSTACK_PARQUET_DIR` must stay
   inside it. CLI `--data-dir` resets both to defaults under that directory.
   Use a fresh private directory (0700 on POSIX). Existing permissions are
@@ -99,6 +108,7 @@ python -m pip check
 ruff check .
 ruff format --check .
 python -m pytest -q
+node --check src/nervstack/dashboard/dashboard.js
 git diff --check
 gitleaks detect --redact --log-opts=--all
 python -m pip_audit --strict --no-deps --disable-pip -r constraints/linux.txt
@@ -108,6 +118,11 @@ python -m twine check --strict "$out"/*
 python tools/check_release.py "$out" --check-environment
 bash tools/smoke_wheel.sh "$out"
 ```
+
+For the offline browser tests, make Playwright available separately
+on `PYTHONPATH` and install Chrome. Run `python -m pytest -q -k browser`.
+The guided test launches the real loopback server with temporary SDK profiles
+and substitutes modeled responses before transport.
 
 The default build makes a wheel from the sdist. Keep the Hatch file list
 and Docker allowlist synchronized. The environment check requires an exact
@@ -141,25 +156,54 @@ or generated bundle. Verify that the packaged example and any synthetic
 
 ## Private API and Docker
 
-Follow the [startup steps](../README.md#optional-local-dashboard).
-`nervstack serve [--port 8000]` binds one worker to 127.0.0.1. Use that
+Follow the [quick start](../README.md#quick-start) or
+[advanced launch](../README.md#advanced-local-dashboard).
+Both launchers bind one worker to 127.0.0.1. Use that
 address or localhost with the selected port. Browsers must use the same
 origin. Non-browser clients may omit Origin. Send `Authorization: Bearer <token>`
 on every `/api/` request. Use a fresh `secrets.token_urlsafe(32)` value.
 The server reads process environment only at startup. Keep the working
 directory and its policy under operator control.
 
+- Unlock uses `GET /api/session`. Only `start` offers guided AWS access.
+  It lists trusted local SDK profile names without resolving credentials.
+  Explicit `POST /api/aws/connect` checks STS in us-east-1. The selected
+  profile may invoke an operator-configured process, SSO or a role chain.
+  Renew expired sessions outside NervStack. Use a non-root commercial AWS
+  identity with the [reviewed reads](../deploy/aws-readonly-audit-policy.json).
+  **Check profiles again** repeats local discovery only. For
+  [console login](https://docs.aws.amazon.com/sdkref/latest/guide/feature-login-credentials.html),
+  the pinned SDK's optional `botocore[crt]==1.45.8` selects `awscrt==0.38.3`.
+  Follow the [quick start](../README.md#quick-start) in a separate environment
+  to keep the exact release dependency check reproducible.
+- `POST /api/aws/analyses` requires confirmation, a connection header,
+  a single-use ticket, 1–32 distinct regions and 7–90 days. It verifies
+  the account and principal again and uses operation-local credentials.
+  Inventory includes global S3 discovery and pricing and commitment reads.
+  The 5,000 modeled-call and 500-page limits exclude credential resolution
+  and SDK retries. They cannot cap charges. Locking or closing a tab does
+  not cancel work. Reconnect and check history before retrying.
+- `GET /api/aws/history` and `/api/aws/history/{scan_id}` require the
+  current connection header and read saved account evidence offline.
+  Managed and external history cannot populate the preview cache.
 - `NERVSTACK_TF_DIR` selects an existing workspace. The default is the packaged
   demo. Indexing skips hidden and dependency directories and reads only
   `.tf` files (512 files, 2 MiB each, 16 MiB total, 10,000 entries, depth 32).
   Policy YAML is limited to 256 KiB without aliases.
-- `NERVSTACK_DATA_DIR` defaults to `data/nervstack`. API storage uses
-  subdirectories by mode and workspace identity, separate from CLI history.
-  `NERVSTACK_EXPORT_DIR` defaults to `nervstack_pr_dry_run_bundle`. Use
+- The workspace API uses subdirectories by mode and workspace identity.
+  `NERVSTACK_EXPORT_DIR` defaults to `nervstack-bundles` beside the
+  platform's default storage root. Use
   three disjoint roots without links. Existing data and bundle roots must
   be private (0700 on POSIX).
+- For an external CLI report, follow the README token steps and launch with
+  `NERVSTACK_LIVE_REPORT_DIR=/absolute/private/cli-data nervstack serve`.
+  Use a separate, existing private directory with a cleanly closed CLI
+  `nervstack.duckdb` (0600 on POSIX). This enables read-only report and
+  history access through `GET /api/live-reports`, `/latest` and
+  `/scans/{scan_id}` under that prefix. No credentials or workspace
+  are needed. Only live rows with a compatible evidence schema are served.
 - POST JSON to `/api/scans` with `{}` for a demo. Optional fields are
-  `regions`, `lookback_days`, `demo` and `export`. Live API access requires
+  `regions`, `lookback_days`, `demo` and `export`. Live workspace scans require
   `NERVSTACK_API_ALLOW_LIVE=true`, an explicit non-demo workspace and
   `demo: false`. Development tests must stay offline.
 - POST `{"scan_id":"<id>","export":true}` to `/api/patches/preview` for a
@@ -174,9 +218,8 @@ directory and its policy under operator control.
   422. The response includes `scan_started_at` and
   `provider_evidence_refreshed: false`. Only a new scan collects fresh evidence.
 - GET `/api/scans` or `/api/scans/{scan_id}` for history and detail.
-  The dashboard checks the token with a one-record demo history request.
   Overview uses all verdicts and service totals. Investigation filters cover
-  up to 50 ranked findings. Scan History lists up to 20 demo records.
+  up to 50 ranked findings. Scan History lists up to 20 records per source.
   Detail is marked historical. It never refreshes provider evidence. Only
   `limit` and `demo=true|false` are accepted. Remove `tf_dir`, `data_dir`,
   `output_dir` and `apply` from clients. Unknown fields and POST query options

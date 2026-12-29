@@ -37,9 +37,18 @@ const pattern = (row) => Object.hasOwn(patterns, row.workload_pattern) ? pattern
 const typeOf = (row) => Object.hasOwn(types, row.resource_type) ? types[row.resource_type] : ["Unknown", "box"];
 const nameOf = (row) => row.name || row.resource_id;
 const action = (row) => row.recommended_action === "upgrade_gp3" ? "Review gp2 to gp3" : "No change proposed";
-const historyPath = "/api/scans?demo=true&limit=20";
+const proposalRequirements = "Proposals require sufficient evidence, a policy-eligible change and a matching Terraform workspace.";
+const demoOptions = { demo: true, lookback_days: 14 };
+const livePath = "/api/live-reports";
+const utc = (value) => new Date(value).toISOString().slice(0, 19).replace("T", " ");
 const validId = (id) => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id);
 let credential = "";
+let live = false;
+let guided = false;
+let options = null;
+let connection = null;
+let selectedProfile = "";
+const accountHistory = "/api/aws/history";
 let pending = null;
 let current = null;
 let invalidReason = "";
@@ -110,23 +119,69 @@ function controls() {
   byId("session").hidden = locked;
   byId("auth-state").textContent = locked ? "API locked" : "Authenticated";
   byId("auth-state").classList.toggle("authenticated", !locked);
-  scan.disabled = busy || locked;
+  byId("modes").hidden = locked;
+  byId("mode-demo").disabled = byId("mode-live").disabled = locked;
+  byId("mode-live").hidden = !options?.guided && !options?.external;
+  byId("mode-external").hidden = !options?.guided || !options?.external;
+  byId("mode-external").setAttribute("aria-pressed", live && !guided && options?.guided);
+  byId("aws-setup").hidden = !guided || view !== "overview";
+  byId("connect-step").hidden = Boolean(connection);
+  byId("connected-step").hidden = !connection;
+  const unavailable = Boolean(options?.profile_error);
+  const selection = byId("profile").selectedOptions[0];
+  byId("connect").disabled = locked || busy || !guided || unavailable || !selection || selection.disabled;
+  byId("retry-profiles").hidden = !guided || Boolean(connection);
+  byId("retry-profiles").disabled = busy || locked;
+  for (const input of document.querySelectorAll("#aws-setup input, #aws-setup select, #disconnect")) {
+    input.disabled = busy || !guided || (input.id === "profile" && unavailable);
+  }
+  reviewScope();
+  byId("mode-demo").setAttribute("aria-pressed", !live);
+  byId("mode-live").setAttribute("aria-pressed", live && (guided || !options?.guided));
+  byId("history-mode").textContent = connection ? "AWS account " + connection.account
+    : live ? "stored Live AWS" : "synthetic";
+  byId("patch-label").textContent = live ? "Recorded proposals" : "Terraform proposals";
+  byId("stored").hidden = !live || view === "history" || (guided && !connection);
+  byId("reload").hidden = !live || guided || view === "history";
+  byId("reload").disabled = !live || busy || locked;
+  scan.hidden = live;
+  scan.disabled = live || busy || locked;
   exportButton.disabled = scan.disabled || !current || Boolean(invalidReason);
+  document.querySelector(".bundle").hidden = live || !current;
+  byId("filters").hidden = byId("result-count").hidden = !current;
   byId("refresh").disabled = busy;
-  for (const item of navigation) item.disabled = busy || locked;
+  const blockNavigation = locked || (busy && view !== "history");
+  for (const item of navigation) item.disabled = blockNavigation;
+  byId("home").disabled = blockNavigation;
   byId("metadata").hidden = !current || view === "history";
-  byId("refresh").hidden = view !== "history";
-  byId("warning").hidden = view === "history" || !current?.incomplete_inventory.length;
+  byId("refresh").hidden = view !== "history" || (guided && !connection);
+  document.querySelector("#history > p").hidden = guided && !connection;
+  byId("warning").hidden = view === "history" || !byId("warning").textContent;
   byId("stale").hidden = !invalidReason || view === "history" || view === "proposals";
-  byId("welcome").hidden = Boolean(current) || view === "history" || busy;
-  byId("welcome-title").textContent = locked ? "Unlock local workspace" : "Ready for a synthetic scan";
+  byId("welcome").hidden = guided || Boolean(current) || view !== "overview" || busy;
+  byId("welcome-title").textContent = locked ? "Unlock local workspace"
+    : live ? "No stored report loaded" : "Ready for a synthetic scan";
   byId("intro").textContent = locked
     ? "Enter the API token from your local server. It stays in memory for this page only."
-    : "Choose Run Synthetic Demo to analyze 14 days of simulated AWS activity. No AWS credentials are needed.";
-  for (const id of views) byId(id).hidden = id !== view || (!current && !["history", "overview"].includes(id));
+    : live ? "Use Reload latest report or choose a saved scan from Scan History."
+    : "Choose Run Synthetic Demo to analyze " + demoOptions.lookback_days + " days of simulated AWS activity. No AWS credentials are needed.";
+  for (const id of views) byId(id).hidden = id !== view;
+}
+
+function analysisHint() {
+  if (!live) return "Choose Run Synthetic Demo to explore the offline sample.";
+  if (!guided) return "Reload the latest report or open a stored CLI report from Scan History.";
+  if (!connection) return "Choose Connect AWS on Overview to see saved analyses or run your first one.";
+  return "Review scope on Overview and choose Run Analysis, or open a saved analysis from Scan History.";
 }
 
 function navigate(id, focus = true) {
+  if (view === "history" && pending) {
+    // A delayed history response must not open a drawer after the user leaves.
+    if (id === view) return;
+    pending.abort();
+    pending = null;
+  }
   view = id;
   announce("");
   for (const item of navigation) {
@@ -134,6 +189,14 @@ function navigate(id, focus = true) {
       item.setAttribute("aria-current", "page");
       document.querySelector("h1").textContent = byId("view-name").textContent = item.textContent;
     } else item.removeAttribute("aria-current");
+  }
+  if (!current && id === "findings") {
+    byId("rows").replaceChildren(empty("No analysis loaded", analysisHint()));
+  }
+  if (!current && id === "proposals") {
+    byId("review").replaceChildren(empty("No proposals to review",
+      proposalRequirements + " " +
+      (live ? "Inventory analysis and stored reports cannot generate proposals." : analysisHint()), "code"));
   }
   controls();
   if (focus) {
@@ -144,28 +207,154 @@ function navigate(id, focus = true) {
 }
 
 function clearScan() {
+  drawer.close();
   current = null;
+  byId("stored").textContent = guided && connection ? "Connected AWS account " + connection.account : "";
   invalidReason = "";
   byId("results").hidden = true;
   for (const node of document.querySelectorAll(".kpis dd")) node.textContent = "—";
   for (const id of ["warning", "total", "services", "donut", "legend", "top", "rows", "review",
-    "region", "type", "evidence", "result-count", "records", "details"]) {
+    "region", "type", "evidence", "result-count", "records", "details", "drawer-title", "stale", "timing", "top-title"]) {
     byId(id).replaceChildren();
   }
-  byId("query").value = "";
+  resetFilters();
+  for (const node of document.querySelectorAll("#filters .filtered")) node.classList.remove("filtered");
+}
+
+function profileHelp(guidance = "") {
+  byId("profile-guidance").textContent = guidance;
+  byId("profile-help").hidden = !guidance;
+  byId("profile-help").open = Boolean(guidance);
+}
+
+function profileNote() {
+  const problem = options.profile_error;
+  byId("profile-note").className = problem ? "error" : "meta";
+  byId("profile-note").textContent = problem || (options.profiles?.length
+    ? "Choose the profile you want to verify. The default SDK chain may use environment credentials."
+    : "No named profiles found. Configure a local AWS profile or use the default SDK credentials.");
+  profileHelp(options.profile_guidance);
+}
+
+function listProfiles() {
+  const profile = byId("profile");
+  profile.replaceChildren();
+  profileNote();
+  if (options.profile_error) {
+    profile.add(new Option("Profiles unavailable", ""));
+    return;
+  }
+  profile.add(new Option("Default AWS SDK credentials", ""));
+  for (const name of options.profiles || []) profile.add(new Option(name, name));
+  profile.value = selectedProfile;
+  if (profile.selectedIndex < 0) {
+    // Keep the explicit selection across retries. Never substitute the default chain.
+    const missing = new Option("Choose an available profile", selectedProfile, true, true);
+    missing.disabled = true;
+    profile.add(missing);
+    byId("profile-note").textContent = "The selected profile is unavailable. Choose a profile to continue.";
+  }
+}
+
+function retryProfiles() {
+  if (!guided || connection || pending) return;
+  request("/api/session", undefined, "Checking local AWS profiles…", "Cannot check local profiles.", (data) => {
+    if (!data.guided || (!data.profile_error && !Array.isArray(data.profiles))) throw new Error();
+    options = data;
+    listProfiles();
+    announce("");
+  });
+}
+
+function resetWorkspace(useLive, useGuided = false, profile = "") {
+  pending?.abort();
+  pending = null;
+  live = useLive;
+  guided = useGuided;
+  connection = null;
+  selectedProfile = profile;
+  profileHelp();
+  for (const id of ["identity", "profile", "regions", "selection", "profile-note"]) byId(id).replaceChildren();
+  byId("days").value = "14";
+  byId("region-list").open = false;
+  byId("scope").open = true;
+  clearScan();
+  navigate("overview", false);
+  if (guided) {
+    listProfiles();
+    for (const name of options.regions) {
+      const label = element("label");
+      const check = element("input");
+      check.type = "checkbox";
+      check.value = name;
+      check.checked = name === "us-east-1";
+      label.append(check, name);
+      byId("regions").append(label);
+    }
+    controls();
+  } else if (live) loadLiveReport();
 }
 
 function lock() {
-  pending?.abort();
-  pending = null;
   credential = token.value = "";
-  drawer.close();
-  clearScan();
-  navigate("overview", false);
+  options = null;
+  resetWorkspace(false);
   token.focus();
 }
 
-// Single flight, including history reads. Locking cancels in-flight UI updates.
+function switchMode(useLive, useGuided = false) {
+  if (!credential || (live === useLive && guided === useGuided)) return;
+  resetWorkspace(useLive, useGuided);
+}
+
+function reviewScope() {
+  const regions = [...document.querySelectorAll("#regions :checked")].map((item) => item.value);
+  const days = byId("days").valueAsNumber;
+  const valid = regions.length > 0 && regions.length <= 32 && byId("days").validity.valid;
+  byId("analyze").disabled = !valid || Boolean(pending) || !guided || !connection?.ticket;
+  byId("selection").textContent = !connection ? "" : valid
+    ? regions.join(", ") + " · " + days + " days"
+    : "Choose 1–32 regions and a window of 7–90 whole days.";
+  return { regions, lookback_days: days };
+}
+
+function connectAWS() {
+  if (!guided || !credential || pending || connection || byId("connect").disabled) return;
+  profileHelp();
+  const profile = byId("profile").value || null;
+  request("/api/aws/connect", { profile, confirm: true }, "Checking identity with AWS STS…",
+    "Could not connect.", (data) => {
+      if (!/^[0-9]{12}$/.test(data.account) || !data.connection || !data.ticket || !data.principal) {
+        throw new Error("Invalid AWS identity");
+      }
+      connection = data;
+      byId("identity").textContent = "Connected · " + data.account + " · " + data.principal;
+      byId("stored").textContent = "Choose Scan History to reopen saved results without contacting AWS.";
+      announce("");
+    });
+}
+
+function analyzeAWS() {
+  const scope = reviewScope();
+  if (!credential || byId("analyze").disabled) return;
+  const ticket = connection.ticket;
+  connection.ticket = null;
+  clearScan();
+  navigate("overview");
+  request("/api/aws/analyses", { ...scope, ticket, confirm: true },
+    "Analysis requested. Waiting for AWS collection and local processing. Locking does not cancel the scan.",
+    "Analysis unconfirmed. Reconnect and check history before retrying.", (data) => {
+      if (!data.ticket) throw new Error("Missing analysis ticket");
+      acceptLiveReport(data, null, false);
+      connection.ticket = data.ticket;
+    });
+}
+
+function requireReconnect() {
+  resetWorkspace(true, true, selectedProfile);
+}
+
+// The controller identity also protects against late responses after switching back.
 async function request(path, body, loading, failure, success, bearer = credential) {
   if (pending || !bearer) return;
   const controller = new AbortController();
@@ -176,7 +365,8 @@ async function request(path, body, loading, failure, success, bearer = credentia
   try {
     const response = await fetch(path, {
       method: body ? "POST" : "GET",
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer,
+        ...(guided && connection ? { "X-NervStack-Connection": connection.connection } : {}) },
       body: JSON.stringify(body),
       cache: "no-store",
       redirect: "error",
@@ -188,6 +378,18 @@ async function request(path, body, loading, failure, success, bearer = credentia
     if (response.status === 401) {
       lock();
       announce("Authentication failed. Enter the local API token.", "error");
+    } else if (!response.ok && guided) {
+      const error = await response.json();
+      if (controller !== pending) return;
+      const submitted = path === "/api/aws/analyses";
+      if (submitted || (connection && response.status === 403)) requireReconnect();
+      if (submitted || path === "/api/aws/connect") profileHelp(error.guidance);
+      const advice = submitted ? " Reconnect and check history before retrying." : "";
+      announce((error.detail || failure) + advice, "error");
+    } else if (live && response.status === 403) {
+      announce("Stored reports are disabled. Set NERVSTACK_LIVE_REPORT_DIR on the local server.", "error");
+    } else if (live && response.status === 404) {
+      announce("No matching Live AWS scan was found in the configured directory.", "error");
     } else if (exporting && [404, 410, 422].includes(response.status)) {
       invalidReason = response.status === 410 ? "Cached evidence expired."
         : response.status === 404 ? "Preview unavailable."
@@ -205,7 +407,8 @@ async function request(path, body, loading, failure, success, bearer = credentia
     }
   } catch {
     if (controller !== pending) return;
-    if (path === "/api/scans") clearScan();
+    if (path === "/api/aws/analyses") requireReconnect();
+    else if (path === "/api/scans" || (live && view === "overview")) clearScan();
     announce(failure + " Check the local connection and response.", "error");
   } finally {
     if (controller === pending) {
@@ -216,25 +419,72 @@ async function request(path, body, loading, failure, success, bearer = credentia
 }
 
 function runScan() {
-  if (pending || !credential) return;
+  if (live || pending || !credential) return;
   clearScan();
   navigate("overview");
-  request("/api/scans", { demo: true, lookback_days: 14 }, "Analyzing synthetic AWS data…", "Scan failed.", (data) => {
+  request("/api/scans", demoOptions, "Analyzing synthetic AWS data…", "Scan failed.", (data) => {
     if (data.account_mode !== "demo" || !validId(data.scan_id) ||
         ![data.verdicts, data.offenders, data.waste_by_service, data.patches, data.incomplete_inventory].every(Array.isArray) ||
         data.offenders.length > 50 || data.patches.some((patch) => patch.action_type !== "upgrade_gp3")) {
       throw new Error("Invalid demo result");
     }
-    current = data;
-    renderOverview();
-    setupFilters();
-    renderProposals();
+    const counts = {};
+    for (const row of data.verdicts) counts[statusOf(row)] = (counts[statusOf(row)] || 0) + 1;
+    showReport({ ...data, evidence_counts: counts, finding_count: data.verdicts.length,
+      patch_count: data.patches.length, lookback_days: demoOptions.lookback_days });
     announce("Completed synthetic scan. " + data.verdicts.length + " findings.", "sr-only");
   });
 }
 
+function loadLiveReport(id) {
+  if (!live || pending || !credential) return;
+  clearScan();
+  navigate("overview");
+  const path = id ? "/scans/" + encodeURIComponent(id) : "/latest";
+  const endpoint = guided ? accountHistory + "/" + encodeURIComponent(id) : livePath + path + "?limit=50";
+  request(endpoint, undefined, "Reading stored AWS evidence…", "Stored report unavailable.",
+    (data) => acceptLiveReport(data, id, true));
+}
+
+function acceptLiveReport(data, id, historical) {
+    const counts = Object.keys(statuses).map((key) => data.evidence_counts?.[key]);
+    if (data.account_mode !== "live" || !validId(data.scan_id) || (id && data.scan_id !== id) ||
+        data.historical !== historical || data.provider_evidence_refreshed !== !historical ||
+        (guided && data.account !== connection.account) ||
+        !data.started_at || !Number.isFinite(Date.parse(data.started_at)) ||
+        ![data.offenders, data.waste_by_service].every(Array.isArray) ||
+        ![...counts, data.patch_count].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+        counts.reduce((a, b) => a + b) !== data.finding_count ||
+        data.offenders.length !== Math.min(50, data.finding_count)) {
+      throw new Error("Invalid stored report");
+    }
+    showReport(data);
+    byId("scope").open = false;
+    announce(historical ? "Loaded stored Live AWS evidence." : "AWS analysis returned.", "sr-only");
+}
+
+function showReport(data) {
+  current = data;
+  byId("timing").textContent = live ? "Started " + utc(data.started_at) + " UTC" : data.lookback_days + "-day window";
+  if (live) {
+    const inventory = data.inventory_complete === false ? "Partial inventory recorded. Totals may be incomplete."
+      : data.inventory_complete === true ? "" : "Inventory completeness unavailable. Totals may be partial.";
+    const completion = data.completed_at ? "" : "Scan completion time unavailable.";
+    byId("warning").textContent = [completion, inventory, ...(data.collection_notes || [])].filter(Boolean).join(" ");
+    const origin = data.historical ? "Stored Live AWS evidence · No provider refresh"
+      : data.inventory_complete === false ? "AWS analysis returned partial inventory" : "AWS evidence collected for this analysis";
+    byId("stored").textContent = [origin, data.account, data.regions?.join(", "),
+      data.lookback_days && data.lookback_days + " days", "Modeled costs of findings in USD"].filter(Boolean).join(" · ");
+  } else if (data.incomplete_inventory.length) {
+    byId("warning").textContent = "Incomplete inventory in " + data.incomplete_inventory.join(", ") + ". Totals may be partial.";
+  }
+  renderOverview();
+  setupFilters();
+  renderProposals();
+}
+
 function exportBundle() {
-  if (!current || invalidReason) return;
+  if (live || !current || invalidReason) return;
   window.scrollTo(0, 0);
   request("/api/patches/preview", { scan_id: current.scan_id, demo: true, export: true },
     "Checking local policy and source against the cached scan…", "Bundle export failed.", (data) => {
@@ -245,24 +495,21 @@ function exportBundle() {
 }
 
 function renderOverview() {
-  const { verdicts, waste_by_service: services, patches, incomplete_inventory: gaps } = current;
+  const { finding_count: total, evidence_counts: counts, waste_by_service: services } = current;
   byId("kpi-spend").textContent = usd(current.total_monthly_spend_usd);
   byId("kpi-savings").textContent = usd(current.total_potential_savings_usd);
-  byId("kpi-patches").textContent = patches.length;
-  byId("kpi-count").textContent = byId("total").textContent = verdicts.length;
-  if (gaps.length) byId("warning").textContent = "Incomplete inventory in " + gaps.join(", ") + ". Totals may be partial.";
+  byId("kpi-patches").textContent = current.patch_count;
+  byId("kpi-count").textContent = byId("total").textContent = total;
   byId("results").hidden = false;
-  byId("top-title").textContent = verdicts.length > current.offenders.length
+  byId("top-title").textContent = total > current.offenders.length
     ? "Highest costs among loaded findings" : "Highest-cost findings";
 
-  const counts = new Map();
-  for (const row of verdicts) counts.set(statusOf(row), (counts.get(statusOf(row)) || 0) + 1);
   let offset = 0;
   for (const [key, [label]] of Object.entries(statuses)) {
-    const count = counts.get(key);
+    const count = counts[key];
     if (!count) continue;
-    const length = count / verdicts.length * 100;
-    const gap = counts.size > 1 ? Math.min(0.8, length / 3) : 0;
+    const length = count / total * 100;
+    const gap = count < total ? Math.min(0.8, length / 3) : 0;
     byId("donut").append(svg("circle", {
       cx: 60, cy: 60, r: 50, pathLength: 100, class: "segment " + key,
       "stroke-dasharray": (length - gap) + " 100", "stroke-dashoffset": -offset,
@@ -277,7 +524,7 @@ function renderOverview() {
     item.append(element("span", "", "dot " + key), label, element("strong", count), icon("right"));
     byId("legend").append(item);
   }
-  if (!verdicts.length) byId("legend").textContent = "No verdicts returned.";
+  if (!total) byId("legend").textContent = "No verdicts returned.";
   const maximum = Math.max(0, ...services.map((s) => Number.isFinite(s.monthly_spend_usd) ? s.monthly_spend_usd : 0));
   for (const service of [...services].sort((a, b) => b.monthly_spend_usd - a.monthly_spend_usd)) {
     const [label, symbol] = typeOf(service);
@@ -330,6 +577,7 @@ function sortedRows(sort) {
 }
 
 function filterRows() {
+  if (!current) return;
   const query = byId("query").value.trim().toLowerCase();
   const rows = sortedRows(byId("sort").value).filter((row) => {
     if (filters.some(([id, , field]) => byId(id).value && byId(id).value !== field(row))) return false;
@@ -340,7 +588,7 @@ function filterRows() {
     node.classList.toggle("filtered", Boolean(node.value && node.value !== "cost"));
   }
   byId("result-count").textContent = rows.length + " of " + current.offenders.length +
-    " loaded · Search and filters cover up to 50 ranked findings per scan.";
+    " loaded · " + current.finding_count + " in scan · Search and filters cover up to 50 ranked findings per scan.";
   renderRows(byId("rows"), rows);
 }
 
@@ -361,10 +609,10 @@ function table(target, label, headers) {
   return grid.createTBody();
 }
 
-function interactiveRow(body, label, open) {
+function interactiveRow(body, label, open, opensDialog = true) {
   const tr = body.insertRow();
   const trigger = button(label, open, "resource");
-  trigger.setAttribute("aria-haspopup", "dialog");
+  if (opensDialog) trigger.setAttribute("aria-haspopup", "dialog");
   tr.insertCell().append(trigger);
   tr.addEventListener("click", (event) => {
     if (!event.target.closest("button") && !trigger.disabled) {
@@ -421,7 +669,11 @@ function investigate(row) {
       ["Tier", row.instance_type_or_tier], ["Workload pattern", pattern(row)], ["Evidence status", badge(row)],
       ["Modeled cost / mo", usd(row.monthly_cost_usd)], ["Actionable savings / mo", usd(row.estimated_monthly_savings_usd)]]),
     element("h3", "Evidence rationale"), element("p", row.rationale || "No rationale supplied."), context,
-    element("h3", "Recommendation"), element("p", action(row)));
+    element("h3", live ? "Recorded recommendation" : "Recommendation"), element("p", action(row)));
+  if (live) {
+    details.append(element("p", byId("stored").textContent + " · " + utc(current.started_at) + " UTC"));
+    return;
+  }
   const index = current.patches.findIndex((patch) => patch.finding_id === row.resource_id &&
     patch.action_type === row.recommended_action);
   if (index >= 0 && statusOf(row) === "eligible" && !invalidReason) {
@@ -435,6 +687,13 @@ function investigate(row) {
 
 function renderProposals() {
   const review = byId("review");
+  if (live) {
+    const reason = current.historical ? "Historical evidence only."
+      : "Inventory-only analysis. No Terraform workspace was used.";
+    review.replaceChildren(empty("Recorded Terraform proposals · " + current.patch_count,
+      reason + " Preview and export are unavailable. " + proposalRequirements, "code"));
+    return;
+  }
   if (invalidReason) {
     review.replaceChildren(empty("Review unavailable", invalidReason + " Run a new synthetic scan.", "clock"));
     return;
@@ -443,7 +702,7 @@ function renderProposals() {
     const reason = current.verdicts.some((v) => statusOf(v) === "eligible")
       ? "No matching Terraform proposal was returned for the eligible findings."
       : "This scan did not establish enough evidence for a reviewable Terraform change.";
-    const block = empty("No Terraform proposals", reason, "code");
+    const block = empty("No Terraform proposals", reason + " " + proposalRequirements, "code");
     block.append(element("p", "Estimated actionable savings per month · " + usd(current.total_potential_savings_usd)));
     block.append(button("Back to findings", () => navigate("findings"), ""));
     review.replaceChildren(block);
@@ -493,25 +752,39 @@ function selectProposal(index) {
 }
 
 function loadHistory() {
+  if (pending || !credential) return;
   const records = byId("records");
   records.replaceChildren();
-  request(historyPath, undefined, "Loading scan history…", "History unavailable.", ({ scans }) => {
-    if (!Array.isArray(scans) || scans.some((s) => s.account_mode !== "demo" || !validId(s.scan_id))) {
+  if (guided && !connection) {
+    records.append(empty("Connect AWS to view account history",
+      "On Overview, choose Connect AWS to verify the account whose saved analyses you want to see.", "clock"));
+    return;
+  }
+  const historyPath = live ? (guided ? accountHistory : livePath) + "?limit=20" : "/api/scans?demo=true&limit=20";
+  request(historyPath, undefined, "Loading scan history…", "History unavailable.", ({ scans, account }) => {
+    if ((guided && account !== connection.account) || !Array.isArray(scans) || scans.length > 20 || scans.some((s) =>
+        s.account_mode !== (live ? "live" : "demo") || !validId(s.scan_id) ||
+        !s.started_at || !Number.isFinite(Date.parse(s.started_at)))) {
       throw new Error("Invalid history");
     }
     announce("");
     if (!scans.length) {
-      records.append(empty("No historical scans", "Run the synthetic demo to record your first scan.", "clock"));
+      records.append(empty("No historical scans", live ? "No stored Live AWS scans found."
+        : "Run the synthetic demo to record your first scan.", "clock"));
       return;
     }
-    const body = table(records, "Historical synthetic scans",
-      ["Started (UTC)", "Modeled cost/mo", "Est. savings/mo", "Protected", "Insufficient evidence", "Unverified"]);
+    const body = table(records, live ? "Stored Live AWS scans" : "Historical synthetic scans",
+      ["Started (UTC)", "Modeled cost of findings/mo", "Est. savings/mo", "Protected", "Insufficient evidence", "Unverified",
+        ...(live ? ["Inventory", "Regions"] : [])]);
     for (const row of scans.reverse()) {
-      const date = new Date(row.started_at).toISOString().slice(0, 19).replace("T", " ");
-      const tr = interactiveRow(body, date, () => historicalDetails(row.scan_id));
+      const tr = interactiveRow(body, utc(row.started_at), () => live
+        ? loadLiveReport(row.scan_id) : historicalDetails(row.scan_id), !live);
       tr.append(element("td", usd(row.total_monthly_spend_usd), "number"),
         element("td", usd(row.total_potential_savings_usd), "number"),
         element("td", row.protected_count), element("td", row.insufficient_count), element("td", row.unverified_count));
+      if (live) tr.append(element("td", row.inventory_complete === false ? "Partial"
+        : row.inventory_complete === true ? "Collected" : "Unknown"),
+        element("td", row.regions?.join(", ") || "Unknown"));
     }
   });
 }
@@ -543,23 +816,45 @@ byId("auth").addEventListener("submit", (event) => {
   if (pending || !token.value.trim()) return;
   const value = token.value.trim();
   token.value = "";
-  request("/api/scans?demo=true&limit=1", undefined, "Checking API token…", "Unable to unlock.", (data) => {
-    if (!Array.isArray(data.scans)) throw new Error("Invalid history");
+  request("/api/session", undefined, "Checking API token…", "Unable to unlock.", (data) => {
+    if (typeof data.guided !== "boolean" || typeof data.external !== "boolean" ||
+        (data.guided && !Array.isArray(data.regions))) throw new Error("Invalid session");
+    options = data;
     credential = value;
-    announce("Workspace unlocked. Ready to scan.", "sr-only");
-    queueMicrotask(() => scan.focus());
+    resetWorkspace(data.guided || data.external, data.guided);
   }, value);
 });
 token.addEventListener("input", controls);
 byId("session").addEventListener("click", lock);
 window.addEventListener("pagehide", lock);
+byId("mode-demo").addEventListener("click", () => switchMode(false));
+byId("mode-live").addEventListener("click", () => switchMode(true, options.guided));
+byId("mode-external").addEventListener("click", () => switchMode(true));
+byId("connect").addEventListener("click", connectAWS);
+byId("retry-profiles").addEventListener("click", retryProfiles);
+byId("profile").addEventListener("change", () => {
+  selectedProfile = byId("profile").value;
+  announce("");
+  profileNote();
+  controls();
+});
+byId("disconnect").addEventListener("click", () => resetWorkspace(true, true));
+byId("regions").addEventListener("change", reviewScope);
+byId("days").addEventListener("input", reviewScope);
+byId("analyze").addEventListener("click", analyzeAWS);
+byId("reload").addEventListener("click", () => loadLiveReport());
 scan.addEventListener("click", runScan);
 exportButton.addEventListener("click", exportBundle);
 byId("refresh").addEventListener("click", loadHistory);
 byId("scan-info").addEventListener("click", () => {
-  showDrawer("Scan details", element("h3", "Synthetic AWS Demo"), element("code", current.scan_id),
-    facts([["Lookback", "14 days"], ["Findings", current.verdicts.length], ["Loaded rows", current.offenders.length]]),
-    element("p", "Evidence covers all scan verdicts. Cost totals cover all scanned resources. The findings table and highest costs use up to 50 rows ranked by savings, then cost."));
+  showDrawer("Scan details", element("h3", live ? (current.historical ? "Stored Live AWS evidence" : "AWS analysis") : "Synthetic AWS Demo"), element("code", current.scan_id),
+    facts([["Started (UTC)", live ? utc(current.started_at) : null],
+      ["Completed (UTC)", live && current.completed_at ? utc(current.completed_at) : null],
+      ["Lookback", current.lookback_days == null ? "Unavailable" : current.lookback_days + " days"],
+      ["Findings", current.finding_count], ["Loaded rows", current.offenders.length]]),
+    live ? element("p", byId("stored").textContent + " " + byId("warning").textContent) : "",
+    element("p", byId("cost-scope").textContent),
+    element("p", "Evidence covers all scan verdicts. Costs include all findings, even when the table shows only the top 50 ranked by savings, then cost."));
 });
 byId("dismiss").addEventListener("click", () => drawer.close());
 for (const item of document.querySelectorAll("[data-view]")) {

@@ -34,12 +34,12 @@
   </svg>
   <a href="#main" class="skip">Skip to workspace</a>
   <aside>
-    <div class="identity">
+    <button class="identity" id="home" data-view="overview" aria-label="NervStack Overview" disabled>
       <svg viewBox="0 0 32 32" aria-hidden="true" class="mark">
         <path d="M2 28V8l6-4v20zm9-23 10 10v10L11 15zm13 3 6-4v20l-6 4z"/>
       </svg>
       NervStack
-    </div>
+    </button>
     <nav aria-label="Workspace">
       <button data-view="overview" aria-current="page" disabled><svg><use href="#grid"/></svg>Overview</button>
       <button data-view="findings" disabled><svg><use href="#search"/></svg>Findings</button>
@@ -62,7 +62,11 @@
   <div class="workspace">
     <header>
       <div class="crumb"><svg><use href="#monitor"/></svg>Local workspace <svg><use href="#right"/></svg><strong id="view-name">Overview</strong></div>
-      <span class="demo"><svg><use href="#cloud"/></svg>Synthetic AWS Demo</span>
+      <div class="modes" id="modes" role="group" aria-label="Report source" hidden>
+        <button id="mode-live" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#cloud"/></svg>Live AWS</button>
+        <button id="mode-external" aria-pressed="false" hidden>Stored CLI</button>
+        <button id="mode-demo" aria-pressed="true" disabled>Synthetic Demo</button>
+      </div>
       <div class="access">
         <span id="auth-state">API locked</span>
         <button id="session" aria-label="Lock workspace" hidden>
@@ -70,16 +74,56 @@
         </button>
       </div>
       <button id="btn-scan" class="primary" disabled><svg><use href="#play"/></svg>Run Synthetic Demo</button>
+      <button id="reload" hidden>Reload latest report</button>
     </header>
     <main id="main" tabindex="-1">
       <div class="heading">
         <h1 tabindex="-1">Overview</h1>
-        <div id="metadata" hidden><span><svg><use href="#clock"/></svg>14-day window</span>
+        <div id="metadata" hidden><span><svg><use href="#clock"/></svg><span id="timing"></span></span>
           <button class="link" id="scan-info">Scan details<svg><use href="#right"/></svg></button>
         </div>
         <button id="refresh" hidden>Refresh history</button>
       </div>
       <p id="status-text" role="status"></p>
+      <section class="panel" id="aws-setup" aria-label="AWS connection and scope" hidden>
+        <div id="connect-step">
+          <h2>Connect AWS</h2>
+          <p>Choose a trusted local profile. NervStack recommends a restricted read-only IAM role. AWS STS confirms identity only. It cannot verify least privilege.</p>
+          <p class="meta">Connecting may run a configured credential process or refresh your AWS session. Never paste AWS keys here.</p>
+          <div class="aws-line">
+            <label>AWS profile<select id="profile" aria-describedby="profile-note"></select></label>
+            <button id="connect" class="primary" disabled>Connect AWS</button>
+            <button id="retry-profiles" hidden>Check profiles again</button>
+          </div>
+          <p id="profile-note" role="status"></p>
+          <details id="profile-help" hidden>
+            <summary>How to resolve this</summary>
+            <p id="profile-guidance"></p>
+          </details>
+        </div>
+        <div id="connected-step" hidden>
+          <div class="aws-line"><strong id="identity"></strong>
+            <button id="disconnect" class="link">Change profile</button>
+          </div>
+          <details id="scope" open>
+            <summary>Review analysis scope</summary>
+            <div class="aws-line">
+              <details id="region-list">
+                <summary>Choose regions</summary>
+                <div id="regions"></div>
+              </details>
+              <label>Observation window (days)
+                <input id="days" type="number" min="7" max="90" value="14" required>
+              </label>
+            </div>
+            <p id="selection"></p>
+            <p>Read-only inventory of EC2, EBS, RDS and networking, with CloudWatch telemetry, account-wide S3 discovery, pricing and commitment checks. No Terraform workspace is used.</p>
+            <p class="meta">Identity verification does not check all IAM permissions. Analysis rechecks your identity and may run your credential process. AWS API charges may apply, including CloudWatch and Cost Explorer. Request limits are not billing caps.</p>
+            <button id="analyze" class="primary" disabled>Run Analysis</button>
+          </details>
+        </div>
+      </section>
+      <p id="stored" class="notice" hidden>Stored Live AWS evidence · No provider refresh. Costs and savings are modeled estimates.</p>
       <p id="warning" class="notice insufficient" hidden></p>
       <p id="stale" class="notice insufficient" hidden></p>
       <section id="welcome" class="panel">
@@ -101,10 +145,10 @@
       </section>
       <section id="overview" aria-label="Scan overview">
         <dl class="kpis panel">
-          <div><dt><svg><use href="#wallet"/></svg>Modeled monthly spend</dt><dd id="kpi-spend">—</dd></div>
+          <div><dt><svg><use href="#wallet"/></svg>Modeled cost of findings / mo</dt><dd id="kpi-spend">—</dd></div>
           <div><dt><svg><use href="#coins"/></svg>Est. actionable savings / mo</dt><dd id="kpi-savings">—</dd></div>
           <div><dt><svg><use href="#search"/></svg>Findings</dt><dd id="kpi-count">—</dd></div>
-          <div><dt><svg><use href="#code"/></svg>Terraform proposals</dt><dd id="kpi-patches">—</dd></div>
+          <div><dt><svg><use href="#code"/></svg><span id="patch-label">Terraform proposals</span></dt><dd id="kpi-patches">—</dd></div>
         </dl>
         <div id="results" hidden>
           <div class="charts">
@@ -121,7 +165,7 @@
             </section>
             <section class="panel">
               <h2>Modeled cost by resource type</h2>
-              <p class="meta">All scanned resources · USD per month</p>
+              <p class="meta" id="cost-scope">Monthly estimates cover scan findings only. The scanner excludes some resources, including attached gp3 volumes. See AWS billing for total account spend.</p>
               <div id="services"></div>
             </section>
           </div>
@@ -165,7 +209,7 @@
         </div>
       </section>
       <section id="history" aria-label="Historical records" hidden>
-        <p>Historical records · Latest 20 synthetic scans. Evidence has not been refreshed. Exports are unavailable here.</p>
+        <p>Historical records · Latest 20 <span id="history-mode">synthetic</span> scans. Modeled costs cover each scan’s findings only. Evidence has not been refreshed. Exports are unavailable here.</p>
         <div id="records" class="panel"></div>
       </section>
       <footer>Proof before delete. <span>All costs and savings are modeled estimates in USD.</span></footer>

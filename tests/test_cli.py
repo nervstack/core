@@ -43,6 +43,7 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
     )
     assert scan_res.exit_code == 0, scan_res.output
     assert "NervStack" in scan_res.output
+    assert "Modeled cost of findings" in scan_res.output
     assert (pr_dir / "patches.json").exists()
     assert (pr_dir / "remediation.patch").exists()
     assert (pr_dir / "PR_SUMMARY.md").exists()
@@ -77,6 +78,13 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
         row["evidence_status"] and row["rationale"] for row in report_payload["top_offenders"]
     )
     assert report_payload["scan_trend"][0]["total_potential_savings_usd"] == 0
+    assert report_payload["selected_scan"]["total_monthly_spend_usd"] == 1260.99
+    printed = runner.invoke(app, ["report", "--data-dir", str(data_dir), "--limit", "1"])
+    assert printed.exit_code == 0, printed.output
+    for text in (scan_res.output, printed.output, report_payload["cost_scope"], summary):
+        assert "scan findings only" in text
+        assert "attached gp3 volumes" in text and "AWS billing for total account spend" in text
+        assert "Monthly Spend" not in text
 
     ddl_res = runner.invoke(
         app,

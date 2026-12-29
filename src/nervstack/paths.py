@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import BinaryIO
+from typing import IO
 
 from nervstack.demo import SAMPLE_INFRA
 
@@ -52,35 +52,50 @@ def _absolute(path: Path) -> Path:
 
 
 def directory(
-    path: Path, *, required: bool = False, private: bool = False, output: bool = False
+    path: Path,
+    *,
+    required: bool = False,
+    private: bool = False,
+    output: bool = False,
+    read_only: bool = False,
+    strict_parents: bool = False,
 ) -> Path:
-    """Check every existing component, including dangling redirects."""
+    """Check redirects and optionally keep checking trust below a private root."""
     path = _absolute(path)
     protected = False
+    shared_parent = False
     system_owner = Path(path.anchor).stat().st_uid if os.name == "posix" else None
     for part in (*reversed(path.parents), path):
         info = _inspect(part)
         if info is None:
-            if required:
+            # A sticky system directory protects an existing child from replacement,
+            # but anyone could create a missing child before the caller opens it.
+            if required or shared_parent:
                 raise PathError("Choose an existing directory.")
             break
         if not stat.S_ISDIR(info.st_mode):
             raise PathError("Expected a directory.")
-        if (private or output) and os.name == "posix":
+        if (private or output or strict_parents) and os.name == "posix":
             if part == path:
                 if info.st_uid != os.geteuid() or info.st_mode & 0o002:
                     raise PathError("Use an operator-owned directory without public write access.")
                 if private and info.st_mode & 0o077:
                     raise PathError("Use a private directory (0700).")
-            if not protected:
-                if info.st_uid not in {0, os.geteuid(), system_owner} or (
-                    info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            if strict_parents or not protected:
+                shared_parent = strict_parents and bool(info.st_mode & 0o022)
+                if (
+                    info.st_uid not in {0, os.geteuid(), system_owner}
+                    or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
+                    or (shared_parent and (part == path or info.st_uid not in {0, system_owner}))
                 ):
                     raise PathError("Use a trusted parent directory without shared write access.")
                 protected = info.st_uid == os.geteuid() and not info.st_mode & 0o077
     if private or output:
         existing = next(parent for parent in (path, *path.parents) if _inspect(parent))
-        if not os.access(existing, os.W_OK | os.X_OK):
+        if read_only and not output:
+            if not os.access(existing, os.R_OK | os.X_OK):
+                raise PathError("Choose a readable application directory.")
+        elif not os.access(existing, os.W_OK | os.X_OK):
             raise PathError("Choose a writable application directory.")
     return path
 
@@ -145,7 +160,7 @@ def make_directory(path: Path) -> Path:
 
 
 @contextmanager
-def atomic_file(path: Path) -> Iterator[BinaryIO]:
+def atomic_file(path: Path) -> Iterator[IO[bytes]]:
     """Stage one private file on the same filesystem before publishing it."""
     path = regular_file(writable(path))
     make_directory(path.parent)
@@ -153,7 +168,7 @@ def atomic_file(path: Path) -> Iterator[BinaryIO]:
     staged = Path(stream.name)
     try:
         with stream:
-            yield stream
+            yield stream.file
         regular_file(path)
         staged.replace(path)
     finally:

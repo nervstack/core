@@ -32,8 +32,10 @@ def listeners(path):
 assert listeners(pathlib.Path("/proc/net/tcp")) == ["0100007F:1F40"]
 ipv6 = pathlib.Path("/proc/net/tcp6")
 assert not ipv6.exists() or not listeners(ipv6)
-assert pathlib.Path("nervstack_pr_dry_run_bundle/patches.json").read_text() == "[]"
-assert pathlib.Path("data/nervstack").stat().st_mode & 0o077 == 0'
+from nervstack.config import application_dir
+root = application_dir()
+assert (root.with_name("nervstack-bundles") / "patches.json").read_text() == "[]"
+assert root.stat().st_mode & 0o077 == 0'
 docker exec "$id" nervstack scan --demo
 docker exec "$id" nervstack report --json
 docker stop --timeout 30 "$id" >/dev/null
