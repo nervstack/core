@@ -672,6 +672,17 @@ def test_reused_scan_id_cannot_export_old_cached_proposal(cached_volume):
     assert response.status_code == 422 and not Path("bundle").exists()
 
 
+def test_cached_preview_rejects_ambiguous_policy(cached_volume):
+    client, report = cached_volume
+    Path(".nervstack.yaml").write_text(
+        "excluded_name_prefixes: [app-]\nexcluded_name_prefixes: []\n", encoding="utf-8"
+    )
+    response = client.post(PREVIEW, json={"scan_id": report.scan_id, "export": True})
+    assert response.status_code == 422
+    assert "Invalid local policy configuration" in response.json()["detail"]
+    assert not Path("bundle").exists()
+
+
 @pytest.mark.parametrize("export", [False, True])
 def test_cached_preview_expiry_is_fixed_at_scan_start(cached_volume, monkeypatch, export):
     client, report = cached_volume

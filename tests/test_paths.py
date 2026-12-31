@@ -348,6 +348,35 @@ def test_overlap_and_invalid_policy_fail_before_aws(
     assert not Path("data").exists()
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        'excluded_tags: {Hold: ["yes"]}\nexcluded_tags: {}',
+        'excluded_tags: {Hold: ["yes"], Hold: []}',
+        "blast_radius: {max_patches_per_run: 1, max_patches_per_run: 25}",
+        "protected_environment: [test]",
+        "blast_radius: {max_patch_per_run: 1}",
+        "blast_radius: {max_monthly_cost_usd_per_patch: .inf}",
+        "blast_radius: {max_patches_per_run: true}",
+        "organization: !!python/str arbitrary",
+        "version: 2",
+        "false",
+        "[]",
+    ],
+)
+def test_ambiguous_policy_fails_before_collection(content, monkeypatch):
+    Path(".nervstack.yaml").write_text(content, encoding="utf-8")
+    seed = Mock(side_effect=AssertionError("Unexpected scan"))
+    monkeypatch.setattr(seed_moto, "synthetic_aws", seed)
+    for command in (["policy-check", "--json"], ["scan", "--demo"]):
+        result = CliRunner().invoke(cli.app, command)
+        assert result.exit_code == 1
+        assert "Invalid local policy configuration" in result.output
+        assert content not in result.output
+    seed.assert_not_called()
+    assert not Path("xdg").exists()
+
+
 def test_scan_id_uniqueness_with_a_frozen_clock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

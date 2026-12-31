@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from nervstack.paths import PathError, read_text, regular_file
 from nervstack.schemas import (
@@ -21,13 +21,26 @@ from nervstack.schemas import (
 )
 
 
+class _PolicyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        # A repeated key would silently replace an earlier exclusion or limit.
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("Duplicate policy key.")
+        return mapping
+
+
 class BlastRadiusLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+
     max_monthly_cost_usd_per_patch: float = Field(default=750.0, gt=0)
     max_patches_per_run: int = Field(default=25, ge=1)
 
 
 class NervStackPolicy(BaseModel):
-    version: int = 1
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(default=1, strict=True, ge=1, le=1)
     organization: str = "InfraNerv"
     excluded_tags: dict[str, list[str]] = Field(
         default_factory=lambda: {
@@ -57,8 +70,11 @@ class NervStackPolicy(BaseModel):
             # Reject aliases before construction to bound YAML expansion.
             if any(isinstance(token, yaml.AliasToken) for token in yaml.scan(raw_text)):
                 raise PathError("Policy aliases are unsupported.")
-            data: dict[str, Any] = yaml.safe_load(raw_text) or {}
-            return cls.model_validate(data)
+            loader = _PolicyLoader(raw_text)
+            try:
+                return cls.model_validate(loader.get_single_data())
+            finally:
+                loader.dispose()
         except (yaml.YAMLError, ValueError, RecursionError) as exc:
             raise PathError("Invalid local policy configuration.") from exc
 
