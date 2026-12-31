@@ -1,31 +1,14 @@
 # How a scan works
 
-NervStack runs in a local Python process. The [overview diagram](../README.md#architecture)
+NervStack runs in a local Python process. The [overview](../README.md#architecture)
 shows the shared path. Module paths below are relative to [src/nervstack](../src/nervstack/).
-
-## Product direction
-
-NervStack is an open-core infrastructure intelligence and optimization product.
-AWS and Kubernetes are the initial platforms. Only AWS collection is implemented
-in this preview. Planned EKS-to-AWS resource correlation will connect workloads
-to their underlying resources so shared costs can be counted once. Azure and
-GCP are future expansion targets.
-
-Python remains the primary backend. The planned React and TypeScript frontend
-will offer a Groundcover-inspired infrastructure topology view. Investigators
-will be able to edit connected-node workflows to explore resource relationships
-without changing the infrastructure itself. The current dashboard is static HTML
-and JavaScript served by FastAPI.
-
-Essential infrastructure safety checks remain open source. Provider access is
-read-only and default-deny. AI must never override deterministic safety policies.
-Infrastructure changes require human review and validation. Autonomous mutation
-is prohibited. Preserve feature-based Git history and keep commits, merges and
-pushes under explicit maintainer control.
 
 ## Entry points and scope
 
 Typer in `cli.py` and FastAPI in `api/server.py` both call `_execute_scan`.
+FastAPI serves the HTML, CSS, JavaScript and SVG assets locally. The guided
+dashboard uses a verified account without indexing Terraform. The CLI and
+advanced workspace API can also generate previews.
 `config.py` reads `NERVSTACK_` environment settings. CLI jobs also read local `.env`.
 See the [migration guide](development.md#migration-to-nervstack) for data and policy paths.
 Only operators select filesystem locations. `schemas.py` defines the
@@ -70,7 +53,7 @@ flowchart LR
 | `pricing` | GetProducts | EC2 and RDS rates via us-east-1 |
 | `ce` | GetSavingsPlansCoverage | Commitment advisor via us-east-1 |
 | `cost-optimization-hub` | ListRecommendations | Advisor in the primary region |
-| `sts` | GetCallerIdentity | Live doctor only, skipped in demo |
+| `sts` | GetCallerIdentity | Guided connection and identity recheck, live CLI and workspace scans, live doctor. Skipped in demo |
 
 An unapproved operation raises `AWSReadOnlyViolation` with only the service
 and operation. The workers propagate it through regional error handling.
@@ -102,7 +85,11 @@ and ListParts to ListMultipartUploadParts.
   without granting GetObject. Review partition, regions and narrower bucket
   or key scopes for each deployment.
 
-AWS evaluates the principal's effective permissions independently. The
+Live access resolves temporary or static credentials once per operation and
+checks a non-root commercial identity. Guided analysis checks that the account
+and principal still match the connection. A modeled operation limit of 5,000
+includes the identity call. SDK retries and credential-provider calls are
+outside that limit. AWS evaluates the principal's effective permissions independently. The
 example does not revoke grants from other policies. Credential providers
 may make their own calls to obtain or refresh credentials. The application
 adds no role assumption or credential management operations.
@@ -160,13 +147,15 @@ bypass the disk metric cache because it lacks verified account identity.
 
 ## From observations to recommendations
 
-The detector retains peaks, idle runs, autocorrelation and Holt-Winters
+The detector computes peaks, idle runs, autocorrelation and Holt-Winters
 forecasts for valid windows. After identity and coverage checks, up to 64
 identical regional vectors and thresholds can reuse statistical features
 within one analysis. No verdicts or telemetry are shared between scans.
-A complete single signal supports an observation.
-It cannot justify removal, scheduling, rightsizing or an endpoint. The API
-and reports expose `evidence_status` and `rationale`. Only `eligible` findings
+A complete single signal supports an `observed` verdict, including low
+activity. The other current evidence states are `protected`, `insufficient`
+and `eligible`. Historical or unrecognized evidence can appear as `unverified`.
+There is no distinct Active verdict. A single signal is insufficient for action.
+The API and reports expose `evidence_status` and `rationale`. Only `eligible` findings
 can carry actionable savings. Policy checks include ignore tags, names,
 protected environments, per-patch cost and proposal count. They apply
 before matching. An unmatched recommendation can consume a slot.
@@ -207,12 +196,16 @@ partitions dropped by the replacement. It writes an empty partition only
 if all row groups still identify that scan. Exports replace individual files
 outside the database transaction. Retry interrupted exports before use.
 CLI reports query DuckDB for service totals, ranked findings and
-trends. The local API separates history by mode and workspace directory
-identity. Its process lock covers scans, history, previews and exports.
+trends. Managed CLI scans and guided analysis verify a saved owner in each
+account database. Workspace API history is keyed by mode and workspace
+directory identity. Use separate roots per account for live workspaces
+and explicit CLI storage. The API lock covers scans, history, previews and exports.
 Synchronous analysis and file I/O can delay requests. A scan can persist
 before export fails.
 
-The dashboard waits for a token and an explicit demo request. The server
-checks Host, Origin and authorization before parsing API options. Previews
+The dashboard waits for a token before requesting session information.
+Connecting an AWS profile and submitting an analysis require separate
+confirmations. The server checks Host, Origin and authorization before parsing
+API options. Previews
 require an existing cached scan. See the [contract](development.md#private-api-and-docker)
 and [limitations](limitations.md) before interpreting a diff.

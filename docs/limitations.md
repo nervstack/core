@@ -1,4 +1,4 @@
-# Development preview limitations
+# Community Alpha limitations
 
 Use isolated synthetic environments. A high confidence score never authorizes
 infrastructure changes. IDs refer to the [roadmap](roadmap.md).
@@ -30,8 +30,9 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   restrict which resources a permitted call can return or control SDK credential
   providers. Reads may cost money and reveal tags, configuration or object keys.
   Unauthorized SDK follow-up operations also fail closed. Offline tests cover
-  local enforcement. Effective IAM, live endpoints and production behavior
-  remain unverified. The CLI can contact AWS without `--demo`.
+  local enforcement. A limited lab demonstration does not validate other
+  accounts, permissions, endpoints or production workloads. CLI scans,
+  doctor and previews can contact AWS without `--demo`.
 - **Terraform.** Literal identifiers and names can be ambiguous. Matching
   does not establish account, region, state, module or instance identity.
   Indexing can skip malformed files. Cached proposals can become stale.
@@ -52,8 +53,11 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   A late failure can leave a partially refreshed bundle or lake.
 - **API.** One operator, one worker and one local machine. Anyone with the
   token can read reports and request enabled operations. No TLS, tenant
-  isolation, proxies or shared storage. Never run concurrent CLI or server
-  processes against the same files.
+  isolation, proxies or shared storage. The bearer has no time limit.
+  [Rotate it](../SECURITY.md#rotate-a-dashboard-token) after exposure.
+  Only managed CLI and guided AWS data use verified account partitions.
+  Use separate private roots for custom paths and advanced workspaces.
+  Never run concurrent CLI or server processes against the same files.
 - **Demo isolation.** Moto temporarily changes process-wide AWS configuration
   and transport. The scan lock covers NervStack's shared scan path and live
   doctor check. Unrelated SDK clients, direct library calls and other processes

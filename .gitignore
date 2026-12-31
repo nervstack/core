@@ -17,10 +17,13 @@ htmlcov/
 coverage.xml
 dist/
 build/
+*.whl
+*.tar.gz
 
 # Private configuration and credentials
 .aws/
 .aws-credentials
+.envrc
 .env
 .env.*
 !.env.example
@@ -28,6 +31,15 @@ build/
 *.pem
 *.key
 *.p12
+*.pfx
+*.ppk
+.netrc
+.pypirc
+id_rsa
+id_ed25519
+.nervstack/
+.nervstack-token
+.nervstack-token.*
 
 # Terraform working data (keep provider locks and examples)
 .terraform/
@@ -53,6 +65,19 @@ nervstack_pr_dry_run_bundle/
 patches.json
 remediation.patch
 PR_SUMMARY.md
+last-report
+report.json
+reports/
+
+# Private assessments, release validation and screen recordings
+/*_project_assessment.txt
+recordings/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.wav
+*.srt
 
 # Local development
 .idea/

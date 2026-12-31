@@ -5,16 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "nervstack"
 dynamic = ["version"]
-description = "Local-first AWS FinOps analysis and reviewable Terraform recommendations"
+description = "Read-only AWS investigation, local evidence history and Terraform previews"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [
-    { name = "Ayush Yaduvanshi", email = "ayush@infranerv.io" },
-]
-maintainers = [
-    { name = "InfraNerv Engineering" },
+    { name = "Ayush Yaduvanshi" },
 ]
 keywords = ["aws", "finops", "terraform", "cloud", "ml", "duckdb"]
 dependencies = [

@@ -1,98 +1,44 @@
 # NervStack
 
-**Proof before delete.**
+**Open-source infrastructure intelligence engine.**
 
-NervStack is an open-core infrastructure intelligence and optimization product.
-This local AWS preview combines inventory, CloudWatch
-signals and policy checks to explain recommendations, estimate monthly costs
-and preview Terraform changes. No hosted service is required.
+NervStack helps engineering teams understand infrastructure and evaluate
+optimization opportunities using evidence. The current Community Alpha
+focuses on read-only AWS investigation from a CLI or local dashboard,
+combining inventory, CloudWatch measurements and protection rules to expose
+modeled costs, evidence gaps and reviewable changes.
 
-> **Community Alpha candidate · 0.1.0 · Unpublished.** Use a trusted single-user machine.
-> Findings never authorize production changes. The detector requires complete
-> hourly telemetry for at least seven days. All EBS snapshots are protected.
-> Keep the authenticated API on loopback in a private environment.
-> Read the [limitations](docs/limitations.md).
+**Community Alpha v0.1.0** · AWS only · Single operator · [Apache-2.0](LICENSE)
 
-[Quick start](#quick-start) · [Architecture](#architecture) ·
-[Development](docs/development.md) · [Roadmap](docs/roadmap.md) ·
+[Try the demo](#quick-start) · [Connect AWS](#connect-aws) ·
+[Safety and limits](#safety-and-limits) · [Development](docs/development.md) ·
 [Security](SECURITY.md)
 
-Use an authorized source checkout or a maintainer-verified local wheel.
-
-## Why investigate idle resources?
-
-An unused instance and a Sunday billing job can look identical on Tuesday.
-A gap in telemetry tells you nothing about activity. A quiet database may be
-a disaster-recovery standby, and an old snapshot may be a required backup.
-If ownership or dependencies are unresolved, investigate before deciding.
-NervStack can suggest where to look. A human reviewer still needs to
-establish workload purpose, recovery needs and likely impact.
+A payroll server can look idle between Fridays. A detached disk can hold the
+only copy of an export. A missing CPU sample tells you nothing about activity.
+NervStack keeps those uncertainties visible. A finding is a reason to
+investigate, never permission to delete.
 
 ## Quick start
 
-Upgrading an existing workspace? Read the [migration guide](docs/development.md#migration-to-nervstack)
-before starting the CLI or dashboard. Settings now use `NERVSTACK_` and
-the default data directory is separate from earlier scans.
-
-The release checks target CPython 3.11–3.14 on Linux x86-64. Other hosts
-remain unverified. From a clean source checkout in a POSIX shell, installation
-needs a patched pip with `--python` support and access to dependencies.
-Run from a trusted working directory and a private, unrecorded terminal.
+Start with synthetic data. No AWS account, Terraform installation or hosted
+service is needed. Use a trusted Linux x86-64 machine, CPython 3.11–3.14
+and a current pip with `--python` support. Installation needs access to the
+dependencies. Use a clean checkout of [nervstack/core](https://github.com/nervstack/core)
+and a shell without AWS credentials or NervStack overrides. Upgrading from
+CloudReaper? Read the [migration guide](docs/development.md#migration-to-nervstack).
 
 ```sh
 python3 -m venv --without-pip .venv-nervstack
 python3 -m pip --python .venv-nervstack/bin/python install -c constraints/linux.txt pip
 . .venv-nervstack/bin/activate
 python -m pip install -c constraints/linux.txt --build-constraint constraints/linux.txt .
-nervstack start
+nervstack --version
+nervstack --help
 ```
 
-1. Open [the local dashboard](http://127.0.0.1:8000/) if the browser
-   doesn't open. Paste the generated **local dashboard token** from your
-   terminal into **Unlock**. Never enter AWS keys here.
-2. In **Live AWS**, select a trusted AWS SDK profile or the default
-   credential chain. Choose **Connect AWS**. This can run an existing
-   configured credential process or refresh temporary credentials.
-   Prefer a restricted read-only IAM role.
-3. Confirm the account and role or user. STS verifies identity only.
-   Review the [read-only IAM example](deploy/aws-readonly-audit-policy.json),
-   choose regions and a 7–90 day window, and review the scope and potential
-   API charges. **Run Analysis** rechecks identity and collects evidence.
-4. Open a finding for its rationale. Check partial inventory and telemetry
-   warnings before interpreting modeled costs and possible savings. **Scan History**
-   reopens saved evidence for this account without refreshing AWS. Guided
-   analysis needs no Terraform workspace and generates no proposals.
-
-Modeled costs cover scan findings only. The scanner excludes some resources,
-including attached gp3 volumes. See AWS billing for total account spend.
-
-If profiles are hidden, check ownership and permissions. For a shared-writable
-default directory you own on Linux or macOS, run `chmod 700 ~/.aws`, then
-choose **Check profiles again**. Renew [SSO](https://docs.aws.amazon.com/cli/latest/reference/sso/login.html)
-with `aws sso login --profile NAME` or [AWS console login](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html#login-with-console-credentials)
-with `aws login --profile NAME` using AWS CLI 2.32.0 or newer. Replace
-`NAME` with the profile supplying the session. Console login needs optional
-CRT support. In the pinned environment, run
-`python -m pip install --only-binary=:all: "botocore[crt]==1.45.8"`
-and restart NervStack. Installing CRT is unnecessary for ordinary SSO profiles.
-
-Use **Lock** to clear the page and Ctrl+C to stop the server. Never forward
-the port. `nervstack start --no-browser --port 8001` prints the alternate
-loopback address. Each launch generates a new token unless you supply
-`NERVSTACK_API_TOKEN`. A generated token goes only to the controlling terminal.
-
-For CLI use, `nervstack scan --regions us-east-1` starts a chargeable AWS
-analysis with the SDK defaults. Add `--profile NAME` to choose a profile.
-`nervstack report` reads the last managed selection offline. Use
-`report --account ACCOUNT_ID` or `report --demo` to select another history.
-`nervstack storage` shows the private data root. On Linux this is
-`$XDG_DATA_HOME/nervstack` or `~/.local/share/nervstack`. Managed CLI and
-dashboard AWS history is separate per account. Existing reports stay in place.
-
-### Offline evaluation
-
-Choose **Synthetic Demo** and **Run Synthetic Demo** in the dashboard, or
-use a temporary workspace with the installed CLI.
+Run the offline demo in a fresh directory. Keep `--demo` on **scan, doctor
+and patch**. Omitting it enables live AWS access and may incur charges.
 
 ```sh
 work=$(mktemp -d)
@@ -100,133 +46,155 @@ cd "$work" || exit 1
 export XDG_DATA_HOME="$work/xdg"
 nervstack doctor --demo --json
 nervstack scan --demo --output-dir bundle
-nervstack report --json
+nervstack report --demo --json
 cat bundle/PR_SUMMARY.md
 ```
 
-Keep `--demo` on scans, doctor and patch previews to avoid live AWS access.
-Use a clean environment without AWS credentials or NervStack overrides.
-The report shows costs by resource type, ranked findings and scan trends. Review
-`bundle/patches.json` and `bundle/remediation.patch` as text only.
+The default two-region fixture contains 14 days of synthetic metrics.
+Look for **10 findings, $1,260.99 in modeled monthly cost, $0.00 in
+estimated actionable savings and zero Terraform proposals**.
 
-`nervstack patch --demo` runs a scan and displays unified diffs. Use
-`--tf-dir` to read a synthetic workspace and `--output-dir` to export a
-review bundle. NervStack never rewrites Terraform source or runs Terraform.
-Outside demo mode, matching requires explicit `--tf-dir`. Existing data and
-bundle directories must be private (0700 on POSIX). The CLI no longer
-accepts `--apply`. API clients should use
-`POST /api/patches/preview` and omit the old `apply` field. Cached API previews
-and exports expire 15 minutes after scan start. They recheck local policy
-and source only. Run a new scan to refresh AWS evidence.
+| Evidence | Findings | Why |
+| --- | ---: | --- |
+| Protected | 3 | A production batch worker and two recovery snapshots |
+| Insufficient evidence | 3 | Detached volumes with unresolved ownership and recovery needs |
+| Observed | 4 | A single workload signal cannot justify a change |
+| Eligible for review | 0 | No volume meets the gp3 review criteria |
 
-### Example from the synthetic demo
+An empty `bundle/patches.json` list and an empty `bundle/remediation.patch`
+are expected. Read the reasons in the summary. The demo measures no realized savings.
 
-The default two-region demo returns **10 findings and 0 Terraform previews**.
-The production Sunday batch worker and two recovery snapshots are protected.
-Three available volumes lack evidence for removal. The remaining four
-workloads show low activity on a single metric. All ten retain their modeled
-costs and receive `no_action`.
+### Local dashboard
 
-| Synthetic monthly estimate | USD |
-| --- | ---: |
-| Modeled cost of findings | $1,260.99 |
-| Actionable estimated savings | $0.00 |
-
-The bundle includes evidence and reasons in `PR_SUMMARY.md`, an empty JSON
-list and an empty diff. The demo measures no customer savings.
-
-### Advanced local dashboard
-
-`nervstack serve` keeps the advanced workspace API and disables guided
-connections. Use a fresh private directory. In a private
-POSIX terminal with tracing and recording off, generate a fresh token and copy
-it from the terminal into the dashboard. Keep it out of URLs, files and logs.
+In the same environment, run this in a private, unrecorded terminal.
 
 ```sh
-cd "$(mktemp -d)" || exit 1
-NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
-export NERVSTACK_API_TOKEN
-printf '%s\n' "$NERVSTACK_API_TOKEN" >/dev/tty
-nervstack serve
-unset NERVSTACK_API_TOKEN
+nervstack start --no-browser
 ```
 
-Open [the dashboard](http://127.0.0.1:8000/), enter the token, choose
-**Unlock**, then **Synthetic Demo** and **Run Synthetic Demo**.
-**Terraform Proposals** can export a local review bundle even when there are
-no proposals. **Scan History** is read-only. Lock the workspace to clear the
-in-memory token. Stop the server
-with Ctrl+C. Never forward or publish the port. See the
-[local API contract](docs/development.md#private-api-and-docker) for directories,
-authentication and preview requests.
+1. Open [127.0.0.1:8000](http://127.0.0.1:8000/). Paste the generated
+   **local dashboard token** into **Unlock**. Never enter AWS keys there.
+2. Select **Synthetic Demo** and **Run Synthetic Demo**. Open a finding
+   to inspect its evidence. **Scan History** reopens saved results.
+3. **Lock** clears the page. Stop the server with Ctrl+C to end access.
+   Keep the loopback port private. Never forward it.
 
-To inspect saved AWS evidence, close the CLI writer and replace the launch line
-above with `NERVSTACK_LIVE_REPORT_DIR=/absolute/private/cli-data nervstack serve`.
-Use the existing CLI data directory containing `nervstack.duckdb`. After
-**Unlock**, select **Live AWS**. Reload reads the latest stored report without
-AWS credentials, a Terraform workspace or provider refresh. With
-`nervstack start` the same optional source appears as **Stored CLI**.
+`nervstack start` can open the browser for you. Use `--port 8001` if needed.
+Each start generates a fresh token unless `NERVSTACK_API_TOKEN` is already
+set. There is no automatic token expiry. Follow the
+[rotation steps](SECURITY.md#rotate-a-dashboard-token) if it was exposed.
+
+## Connect AWS
+
+**Optional and billable.** Use a restricted, non-root identity in the
+commercial AWS partition. Review effective IAM grants independently.
+NervStack never installs policies. Start from the
+[example read policy](deploy/aws-readonly-audit-policy.json) and
+[operation and IAM mapping](docs/architecture.md#read-only-aws-execution).
+
+| Access | Purpose and failure behavior |
+| --- | --- |
+| STS `GetCallerIdentity` | Required identity check, no explicit IAM grant needed. Failed verification stops the scan. |
+| EC2, RDS, ELBv2 and S3 reads | Inventory and related metadata. Denied reads can leave whole services or regions missing, or an attribute unknown. S3 bucket discovery is account-wide before region filtering. |
+| CloudWatch `GetMetricData` | Required for workload observations. Missing hours or failed collection block classification. |
+| Pricing `GetProducts` | Optional for live prices. The model can use cached or fallback rates. |
+| Cost Explorer and Cost Optimization Hub | Optional commitment context. Coverage and recommendation lookups can be unavailable. |
+
+The scanner can attempt optional reads even without grants. Check collection
+notes, partial results and telemetry gaps before interpreting a total.
+Identity verification alone says nothing about access to individual services.
+
+1. Configure a trusted local [Boto3 profile or default credential chain](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html).
+   The default chain can use environment credentials. A selected profile can
+   run a credential helper or refresh a role or SSO session. Renew sign-in
+   outside NervStack. See [profile troubleshooting](docs/development.md#private-api-and-docker).
+2. In `nervstack start`, choose **Live AWS**, a profile and **Connect AWS**.
+   This checks STS in us-east-1. Confirm the displayed account and identity.
+3. Select 1–32 distinct regions and 7–90 days. **Run Analysis** rechecks
+   identity and starts collection. Guided analysis requires no workspace
+   and generates **no Terraform proposals**.
+
+For a live CLI scan, use `nervstack scan --profile NAME --regions us-east-1 --lookback-days 7`
+with your profile name. Omit `--profile` for the SDK defaults. By default,
+`scan` requests 14 days in us-east-1 and us-west-2. Run `nervstack storage` to see the
+data root and `nervstack report` to read the last managed selection offline.
+Use separate private directories for different accounts with custom storage.
+
+### Recorded AWS demonstration
+
+In a seven-day lab investigation, the instance had a gap in its CPU history
+and the detached volume lacked evidence for removal. The snapshot was
+protected. Those three findings modeled **$7.72 per month**, with **$0 in
+estimated actionable savings** and **zero proposals**. No realized savings
+were verified. This lab is separate from the ten-finding synthetic demo.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    UI[Local dashboard] <--> API[FastAPI]
-    CLI[Typer CLI] --> Scan[Shared scan pipeline]
-    API --> Scan
-    Scan --> Inventory[AWS inventory scanners]
-    Pricing[Cached or fallback rates and AWS Pricing] --> Inventory
-    Inventory --> CW[CloudWatch collection]
-    Inventory --> Detector[Statistical and rule-based analysis]
-    CW --> Detector
-    Detector --> Policy[YAML policy checks]
-    Policy --> HCL[Terraform previews]
-    Policy --> Report[Scan report]
-    HCL --> Report
-    Report --> Store[DuckDB and Parquet export]
-    Store --> Queries[DuckDB reports]
-    Queries --> CLI
-    Queries --> API
-    Report --> Bundle[Optional local review bundle]
-```
+The CLI and FastAPI dashboard share a [scan pipeline](docs/architecture.md).
 
-- Boto3 scanners select EC2 instances, EBS volumes and snapshots, Elastic IPs,
-  RDS instances, NAT gateways, ELBv2 load balancers and S3 buckets with stale
-  multipart uploads.
-- Hourly CPU, connection or traffic statistics inform workload rules for
-  EC2, RDS and NAT respectively. Other findings use resource attributes.
-- The only current proposal is a [limited gp2-to-gp3 review](docs/architecture.md#from-observations-to-recommendations).
-  A local `.nervstack.yaml` can further restrict proposals. Mandatory evidence
-  and recovery checks always apply.
+1. **Collect.** Bounded workers read selected running EC2 instances, EBS
+   volumes and snapshots, unassociated Elastic IPs, RDS instances, NAT
+   gateways, ELBv2 load balancers and S3 multipart upload metadata.
+2. **Evaluate.** For EC2 CPU, RDS connections and NAT egress, every closed
+   UTC hour in the selected window must have a valid observation. Seven days
+   require 168 observations. Protection and local policy apply even when a
+   workload looks idle. Structural findings use inventory evidence.
+3. **Review.** Inspect reasons, estimates and gaps. DuckDB stores history
+   and Parquet holds exported findings and metrics. Managed CLI and guided
+   AWS histories are separated by account. Reopening a report never
+   refreshes AWS evidence.
 
-See [how a scan works](docs/architecture.md) for concurrency, pricing,
-classification and storage details.
+### Terraform previews
 
-## AWS safety and limitations
+The only supported change is a [gp2-to-gp3 data volume review](docs/architecture.md#from-observations-to-recommendations).
+It requires an explicit `NervStackReview=gp3` volume tag, matching owner
+and non-production environment on the volume and running instance, a
+confirmed non-root attachment, compatible performance, positive modeled
+savings and policy approval. A preview also needs a unique compatible
+literal Terraform match. Names cannot prove identity.
 
-NervStack checks each AWS operation against a fixed
-[service and operation inventory](docs/architecture.md#read-only-aws-execution)
-before the SDK sends it. Unknown services, unlisted reads and writes fail
-locally even with broader credentials. Only the isolated Moto seeder writes
-synthetic resources. Demo scanners use the same guard. Run one scan at a
-time. Live account testing is deferred to
-[controlled maintainer validation](docs/development.md#deferred-aws-validation).
+Use `nervstack patch --demo` for an offline preview. A live CLI preview
+requires an explicit `--tf-dir`. The [advanced workspace API](docs/development.md#private-api-and-docker)
+also supports previews with explicit live opt-in. Cached API previews expire
+15 minutes after scan start. They recheck policy and local source only.
+NervStack checks HCL syntax in memory. It never rewrites Terraform source,
+runs Terraform, merges pull requests or changes cloud resources.
 
-Use independent least-privilege IAM. The [example policy](deploy/aws-readonly-audit-policy.json)
-is for review only. Offline tests do not establish live AWS behavior or
-the safety of proposed changes. The prototype lacks comprehensive
-dependency analysis, verified Terraform identity and
-measured savings. The [engineering roadmap](docs/roadmap.md) prioritizes
-foundation and security, then AWS intelligence and Kubernetes integration.
+### Advanced local dashboard
 
-## Contributing and security
+`nervstack serve` requires an operator-supplied `NERVSTACK_API_TOKEN`
+and disables guided profile connections. Use a fresh private token for one
+process. See [local API setup](docs/development.md#private-api-and-docker)
+for the launch procedure, read-only access to an existing CLI report and
+the workspace and export boundaries.
 
-Start with [contributing](CONTRIBUTING.md) and the
-[development guide](docs/development.md). Follow the [security policy](SECURITY.md)
-for private reports. Keep credentials, customer data and Terraform state
-out of issues and contributions.
+## Safety and limits
 
-## License
+- The application rejects unlisted SDK operations before dispatch. AWS IAM
+  independently controls access. The guard assumes trusted dependencies,
+  SDK configuration and host. Moto provisioning is confined to the offline fixture.
+- All EBS snapshots are protected, including old ones. Known recovery
+  resources, replicas and standbys are protected. **Observed** can include
+  quiet workloads. **Eligible for review** still requires a person to verify
+  identity, ownership, dependencies, performance and recovery.
+- Costs cover selected findings only. Attached gp3 volumes, many AWS
+  services and some recent snapshots are outside inventory. Estimates can
+  differ from the AWS bill. Eligible savings can exist without a matching diff.
+- This early Alpha is for one operator on a trusted machine. Treat local
+  reports, diffs and storage as sensitive. Native macOS and Windows runs
+  remain unverified. Read the [limitations](docs/limitations.md).
+
+## Roadmap and community
+
+The [community roadmap](docs/roadmap.md) prioritizes deeper AWS evidence
+and resource relationships. Kubernetes correlation is planned. This Alpha
+collects AWS evidence only.
+
+Report ordinary bugs in [Issues](https://github.com/nervstack/core/issues)
+with synthetic examples. See [Contributing](CONTRIBUTING.md) for local
+checks and [Security](SECURITY.md) for private disclosure. Keep credentials,
+account IDs, state and customer reports out of public discussions.
 
 NervStack is licensed under the [Apache License 2.0](LICENSE).
+Earlier CloudReaper packages credited InfraNerv Engineering as maintainer.
 See [NOTICE](NOTICE) for attribution. Dependencies retain their own licenses.

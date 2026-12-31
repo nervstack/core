@@ -41,7 +41,12 @@ and review these settings.
   file without replacing any existing rules. Compare with
   `nervstack policy-check --policy .cloudreaper.yaml --json` when migrating.
   Both `ReaperIgnore` and `NervStackIgnore` remain effective with custom rules.
-  The default production policy blocks every change action.
+  The default production policy blocks every change action. Run
+  `nervstack policy-check --json` before scanning. Version 1 accepts a YAML
+  mapping. Omit the file or use `{}` for defaults. Duplicate keys, unrecognized
+  fields, unsupported versions, aliases and non-mappings now fail validation.
+  Use positive finite numbers for cost limits and integers for proposal counts.
+  Quote tag strings such as `"yes"` so YAML preserves them as text.
 - **Storage.** `nervstack storage` prints the active root. Linux uses
   `$XDG_DATA_HOME/nervstack` or `~/.local/share/nervstack`, macOS uses
   `~/Library/Application Support/nervstack` and Windows uses
@@ -81,8 +86,8 @@ and review these settings.
    [operation inventory](architecture.md#read-only-aws-execution).
 3. Check the AWS Service Authorization Reference. Update the
    [IAM example](../deploy/aws-readonly-audit-policy.json) and test any
-   differing action names. Keep local policy violations fatal. An unauthorized
-   read must never turn into a successful scan with missing data.
+   differing action names. Keep local allowlist violations fatal. For allowed
+   operations denied by AWS, preserve uncertainty and report collection gaps.
 4. Add offline success and rejection tests. Use botocore Stubber or
    `synthetic_aws()` and verify denied calls never reach transport. Run
    `python -m pytest -q tests/test_aws_runtime.py tests/test_scanners.py`
@@ -119,10 +124,18 @@ python tools/check_release.py "$out" --check-environment
 bash tools/smoke_wheel.sh "$out"
 ```
 
-For the offline browser tests, make Playwright available separately
-on `PYTHONPATH` and install Chrome. Run `python -m pytest -q -k browser`.
+For the offline browser tests, install Google Chrome and keep Playwright
+outside the release environment. From the activated environment, run
+
+```sh
+browser=$(mktemp -d)
+python -m pip install --target "$browser" playwright
+PYTHONPATH="$browser" python -m pytest -q -k browser
+```
+
 The guided test launches the real loopback server with temporary SDK profiles
-and substitutes modeled responses before transport.
+and substitutes modeled responses before transport. The CI Python jobs skip
+the browser tests when Playwright is absent. Check the separate results.
 
 The default build makes a wheel from the sdist. Keep the Hatch file list
 and Docker allowlist synchronized. The environment check requires an exact
@@ -162,8 +175,32 @@ Both launchers bind one worker to 127.0.0.1. Use that
 address or localhost with the selected port. Browsers must use the same
 origin. Non-browser clients may omit Origin. Send `Authorization: Bearer <token>`
 on every `/api/` request. Use a fresh `secrets.token_urlsafe(32)` value.
-The server reads process environment only at startup. Keep the working
-directory and its policy under operator control.
+The server reads its environment at startup and ignores the CLI's `.env`.
+Keep the working directory and its policy under operator control.
+
+For `serve`, use a private Bash terminal with recording and tracing off.
+The following subshell generates a fresh token, shows it on the controlling
+terminal for **Unlock** and discards the variable on exit. Use a temporary
+working directory without custom NervStack paths or AWS credentials.
+
+```sh
+(
+  set -e
+  cd "$(mktemp -d)"
+  export XDG_DATA_HOME="$PWD/xdg"
+  NERVSTACK_API_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+  printf '%s\n' "$NERVSTACK_API_TOKEN" >/dev/tty
+  export NERVSTACK_API_TOKEN
+  nervstack serve
+)
+```
+
+Open [the dashboard](http://127.0.0.1:8000/), unlock it and run **Synthetic Demo**.
+Stop the process with Ctrl+C. For automated verification, export a new token
+in a private subshell, omit the display step and run `python tools/smoke_api.py`
+from the checkout with the same token while the server runs. The smoke test
+creates synthetic history and a bundle. Use disposable, separate storage.
+See [token rotation](../SECURITY.md#rotate-a-dashboard-token).
 
 - Unlock uses `GET /api/session`. Only `start` offers guided AWS access.
   It lists trusted local SDK profile names without resolving credentials.
@@ -195,7 +232,7 @@ directory and its policy under operator control.
   platform's default storage root. Use
   three disjoint roots without links. Existing data and bundle roots must
   be private (0700 on POSIX).
-- For an external CLI report, follow the README token steps and launch with
+- For an external CLI report, replace the launch line above with
   `NERVSTACK_LIVE_REPORT_DIR=/absolute/private/cli-data nervstack serve`.
   Use a separate, existing private directory with a cleanly closed CLI
   `nervstack.duckdb` (0600 on POSIX). This enables read-only report and
@@ -272,7 +309,7 @@ memory locally. It can limit throughput on larger queries. Compare both
 wall time and peak RSS on the intended host. Synthetic results cannot establish
 production capacity or relax the 15-minute preview expiry.
 
-## Deferred AWS validation
+## Controlled AWS validation
 
 Only a maintainer with separate authorization should conduct this check.
 
@@ -300,11 +337,12 @@ Only a maintainer with separate authorization should conduct this check.
 
 ## Before publication
 
-Keep 0.1.0 for this unpublished Community Alpha candidate. A maintainer must
+The Community Alpha candidate uses version 0.1.0. A maintainer must
 approve the final version and verify package-name availability, publisher
-authorization, branding and the [private reporting channel](../SECURITY.md).
+authorization, branding and a [private reporting channel](../SECURITY.md).
 Review all public-bound files and history with redacted secret scanning,
 third-party licenses, bundled native libraries, source obligations and image
 notices. Preserve historical NOTICE and author attribution. Require independent
-private CI, container and live checks. The workflow retains no build artifacts
-and has no publication step or publisher credentials.
+private CI and container checks on the exact candidate commit. Review any
+separately authorized lab results and release assets privately. The workflow
+retains no build artifacts and has no publication step or publisher credentials.
