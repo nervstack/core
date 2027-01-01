@@ -86,17 +86,18 @@ async def test_all_kinds_round_trip(adapter, settings, monkeypatch, gp2_volume):
             row.metadata = {"source_volume_state": "unknown", "age_days": None}
         if row.resource_type == ResourceType.S3_BUCKET:
             row.metadata = {"enumeration_complete": True, "has_abort_lifecycle": False}
-        spec = aws.metric_spec(row.resource_type)
-        if spec:
-            signals[row.resource_id] = seed_moto.build_hourly_series(
-                row.resource_id, spec.metric_name, spec.unit, 168, "zero", NOW
+        for spec in aws.metric_specs(row.resource_type):
+            signals.setdefault(row.resource_id, {})[spec.metric_name] = (
+                seed_moto.build_hourly_series(
+                    row.resource_id, spec.metric_name, spec.unit, 168, "zero", NOW
+                )
             )
     inventory_stubs(monkeypatch, rows)
     fetch = metrics_stub(monkeypatch, signals.copy())
     inventory, telemetry = await collect(adapter, aws.DEMO)
     assert inventory.status == telemetry.status == Status.COMPLETE
     assert fetch.await_args.kwargs == {"lookback_days": 7, "end_time": NOW}
-    assert len(telemetry.items) == 3
+    assert len(telemetry.items) == 11
     for row, item in zip(rows, inventory.items, strict=True):
         assert item.identity.kind == row.resource_type.value
         assert item.identity.scope == aws.DEMO
@@ -227,7 +228,9 @@ async def test_misassociated_or_invalid_series_stops_scan(settings, adapter, mon
     series = seed_moto.build_hourly_series(
         row.resource_id, "CPUUtilization", "Percent", 168, "zero", NOW
     )
-    metrics_stub(monkeypatch, {row.resource_id: series.model_copy(update=change)})
+    metrics_stub(
+        monkeypatch, {row.resource_id: {series.metric_name: series.model_copy(update=change)}}
+    )
     with pytest.raises(runtime.ProviderError):
         await aws.collect_for_analysis(aws.DEMO, settings, NOW)
 
@@ -240,11 +243,11 @@ async def test_partial_samples_and_ambiguous_selection(adapter, settings, monkey
     )
     series.collection_complete = False
     series.collection_issue = "CloudWatch request failed or pagination was interrupted."
-    metrics_stub(monkeypatch, {row.resource_id: series})
+    metrics_stub(monkeypatch, {row.resource_id: {series.metric_name: series}})
     inventory, telemetry = await collect(adapter, aws.DEMO)
     assert telemetry.status == Status.PARTIAL
     inputs = aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
-    assert inputs.gaps == 1 and inputs.metrics[row.resource_id] == series
+    assert inputs.gaps == 1 and inputs.metrics[row.resource_id][series.metric_name] == series
     (obs,) = telemetry.items
     for extra in (
         obs.model_copy(update={"metric": "additional"}),
@@ -338,7 +341,7 @@ def test_cli_contract_round_trip_and_history(monkeypatch, tmp_path):
 
     def verify(inventory, telemetry, *args):
         assert inventory.scope == telemetry.scope == aws.DEMO
-        assert len(inventory.items) == 10 and len(telemetry.items) == 5
+        assert len(inventory.items) == 10 and len(telemetry.items) == 17
         seen.append((inventory.version, telemetry.version))
         return original(inventory, telemetry, *args)
 
@@ -346,7 +349,8 @@ def test_cli_contract_round_trip_and_history(monkeypatch, tmp_path):
     result = CliRunner().invoke(cli.app, ["scan", "--demo", "--data-dir", "."])
     assert result.exit_code == 0, result.output
     assert seen == [(VERSION, VERSION)]
-    assert "Telemetry sufficient" in result.output
+    assert "Combined telemetry sufficient" in result.output
+    assert "NetworkIn" in result.output
     with FinOpsLakehouse(Settings(data_dir=tmp_path), read_only=True) as lake:
         (report,) = lake.get_scan_trend()
         assert report["total_monthly_spend_usd"] == 1260.99 and report["telemetry_gaps"] == 0
@@ -420,15 +424,21 @@ def test_reject_contradictory_completeness(complete, flag, settings):
 
 
 async def test_nested_quality_boundary(adapter, settings, monkeypatch):
-    row = finding(metadata={"_telemetry_quality": {"suitable": True}})
+    row = finding(
+        metadata={
+            "_telemetry_quality": {"suitable": True},
+            "_workload_evidence": {"sufficient": True},
+        }
+    )
     inventory_stubs(monkeypatch, [row])
     series = seed_moto.build_hourly_series(
         row.resource_id, "CPUUtilization", "Percent", 168, "zero", NOW
     )
-    metrics_stub(monkeypatch, {row.resource_id: series})
+    metrics_stub(monkeypatch, {row.resource_id: {series.metric_name: series}})
     inventory, telemetry = await collect(adapter, aws.DEMO)
     inputs = aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
     assert "_telemetry_quality" not in inputs.findings[0].metadata
+    assert "_workload_evidence" not in inputs.findings[0].metadata
     (obs,) = telemetry.items
     for change in (
         {"values": (True,) * 168},
@@ -443,3 +453,51 @@ async def test_nested_quality_boundary(adapter, settings, monkeypatch):
     inventory.items[0].attributes["bad"] = object()
     with pytest.raises(CollectionError):
         aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
+
+
+async def test_secondary_scope_and_duplicate_revalidation(adapter, settings, monkeypatch):
+    row = finding()
+    inventory_stubs(monkeypatch, [row])
+    signals = {
+        s.metric_name: seed_moto.build_hourly_series(
+            row.resource_id, s.metric_name, s.unit, 168, "zero", NOW
+        )
+        for s in aws.metric_specs(row.resource_type)
+    }
+    metrics_stub(monkeypatch, {row.resource_id: signals})
+    inventory, telemetry = await collect(adapter, aws.DEMO)
+    first, secondary, last = telemetry.items
+    identity = secondary.identity
+    for change in (
+        {"authority": "111111111111"},
+        {"synthetic": False},
+        {"namespace": "another"},
+        {"provider": "other"},
+    ):
+        scope = identity.scope.model_copy(update=change)
+        bad = secondary.model_copy(
+            update={"identity": identity.model_copy(update={"scope": scope})}
+        )
+        with pytest.raises(CollectionError):
+            aws.for_analysis(
+                inventory,
+                telemetry.model_copy(update={"items": (first, bad, last)}),
+                aws.DEMO,
+                settings,
+                NOW,
+            )
+    for bad in (
+        last,
+        secondary.model_copy(update={"source": "unexpected"}),
+        secondary.model_copy(update={"unit": "Percent"}),
+        secondary.model_copy(update={"requested_start": first.requested_start - timedelta(days=1)}),
+        secondary.model_copy(update={"values": (False,) * 168}),
+    ):
+        with pytest.raises(CollectionError):
+            aws.for_analysis(
+                inventory,
+                telemetry.model_copy(update={"items": (first, bad, last)}),
+                aws.DEMO,
+                settings,
+                NOW,
+            )

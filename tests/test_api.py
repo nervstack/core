@@ -321,6 +321,12 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         rows = client.get(f"{SCANS}/{scan_id}").json()["offenders"]
         assert rows == data["offenders"]
         assert data["telemetry_gaps"] == 0
+        evidence = [r["workload_evidence"] for r in rows]
+        assert sum(e["sufficient_count"] for e in evidence) == 17
+        assert sum(e["sufficient"] for e in evidence) == 5
+        assert sum(r["workload_pattern"] == "zombie" for r in rows) == 1
+        for name in ("NetworkIn", "ReadIOPS", "BytesInFromDestination"):
+            assert any(name in e["activity_signals"] for e in evidence)
         quality = [r["telemetry_quality"] for r in rows]
         assert sum(q["suitable"] and q["valid"] == 336 for q in quality) == 5
         assert sum(q["state"] == "not_applicable" for q in quality) == 5
@@ -391,7 +397,7 @@ def test_api_demo_defaults(client: TestClient, monkeypatch) -> None:
     handoff.assert_called_once()
     inventory, telemetry, scope, *_ = handoff.call_args.args
     assert inventory.scope == telemetry.scope == scope == aws_provider.DEMO
-    assert len(inventory.items) == 10 and len(telemetry.items) == 5
+    assert len(inventory.items) == 10 and len(telemetry.items) == 17
     data = response.json()
     scan_id = data["scan_id"]
     assert data["total_monthly_spend_usd"] == 1260.99
@@ -615,11 +621,32 @@ def test_dashboard_browser(cached_volume, token):
             ("unavailable", None, "Coverage unknown"),
         ):
             page.evaluate(
-                """q => investigate({...current.offenders[0], telemetry_quality:q})""",
+                """q => investigate({...current.offenders[0],
+                   workload_evidence:null, telemetry_quality:q})""",
                 dict(state=state, valid=valid, expected=168, reason="<b>literal</b>"),
             )
             assert text in page.inner_text("dialog")
             assert "<b>literal</b>" in page.inner_text("dialog")
+            assert "Multi-metric history unverified" in page.inner_text("dialog")
+        page.evaluate("""() => investigate({...current.offenders[0], workload_evidence:{
+            state:"insufficient", sufficient_count:2, required_count:3,
+            explanation:"NetworkOut unavailable", metrics:[
+              {metric_name:"NetworkOut", unit:"Bytes", state:"unavailable",
+               valid:null, expected:168, reason:"permission_denied"},
+              {metric_name:"NetworkIn", unit:"Bytes", state:"sufficient",
+               valid:168, expected:168, suitable:true}
+            ]}})""")
+        text = page.inner_text("dialog")
+        assert "Combined telemetry insufficient" in text and "2 of 3 sufficient" in text
+        assert "NetworkOut (Bytes)" in text and "permission denied" in text
+        assert "Coverage unknown" in text and "168 of 168 valid hours" in text
+        page.evaluate("""() => investigate({...current.offenders[0], workload_evidence:{
+            state:"sufficient", sufficient_count:3, required_count:3,
+            explanation:"Activity observed on NetworkIn.", joint_quiet_hours:167,
+            metrics:[]}, rationale:"Traffic blocks a low-activity conclusion."})""")
+        text = page.inner_text("dialog")
+        assert "Activity observed on NetworkIn" in text and "Joint quiet hours · 167" in text
+        assert "Traffic blocks a low-activity conclusion" in text
         page.keyboard.press("Escape")
         assert page.locator("#rows button").evaluate("el => el === document.activeElement")
         page.click("#home")
@@ -1169,3 +1196,37 @@ def test_stored_report_browser(stored_reports, token):
         assert all(path.startswith(LIVE) for path in calls[1:])
         assert not errors
         browser.close()
+
+
+def test_external_multi_metric_history(stored_reports, token):
+    from tests.test_multi_metric import END, RDS, group, resource
+
+    row = resource(RDS)
+    signals = group(row)
+    signals["WriteIOPS"].values[-1] = 0.5
+    metrics = {row.resource_id: signals}
+    findings, verdicts = WorkloadDetector().analyze_findings(
+        [row], metrics, observation_time=END, lookback_days=7
+    )
+    scan = ScanReport(
+        scan_id="external",
+        account_mode="live",
+        started_at=END,
+        completed_at=END,
+        lookback_days=7,
+        findings=findings,
+        verdicts=verdicts,
+        telemetry_gaps=0,
+    )
+    with FinOpsLakehouse(stored_reports) as lake:
+        lake.ingest_report(scan, metrics)
+    with client_for(token) as client:
+        response = client.get(LIVE + "/scans/external")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["historical"] and not data["provider_evidence_refreshed"]
+        (stored,) = data["offenders"]
+        assert stored["workload_evidence"]["activity_signals"] == ["WriteIOPS"]
+        assert stored["workload_evidence"]["joint_quiet_hours"] == 167
+        assert stored["metadata"] is None and stored["recommended_action"] == "no_action"
+        assert client.post(PREVIEW, json={"scan_id": "external", "demo": False}).status_code == 403

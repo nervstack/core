@@ -18,26 +18,33 @@ from nervstack.policy import actionable_savings, gp3_savings, protection_reason
 from nervstack.schemas import (
     ActionType,
     EvidenceStatus,
-    MetricSeries,
     MLVerdict,
     ResourceFinding,
     ResourceType,
     WorkloadPattern,
     utc_now,
 )
-from nervstack.telemetry import QUALITY_KEY, Quality, State, assess
+from nervstack.telemetry import (
+    EC2_IDLE_PERCENT,
+    QUALITY_KEY,
+    WORKLOAD_KEY,
+    Signals,
+    State,
+    WorkloadEvidence,
+    assess_workload,
+    signal_map,
+)
 
 HOURS_PER_DAY = 24
 HOURS_PER_WEEK = 168
 
 # EC2 CPU utilization thresholds (percent)
-EC2_ZOMBIE_MEAN_MAX = 2.5
+EC2_ZOMBIE_MEAN_MAX = EC2_IDLE_PERCENT
 EC2_ZOMBIE_P95_MAX = 5.0
 EC2_ZOMBIE_IDLE_STREAK_MIN = 168
 EC2_BATCH_IDLE_STREAK_MIN = 48
 EC2_BATCH_SPIKE_P95_MIN = 20.0
 EC2_BATCH_BURST_RATIO_MIN = 8.0
-EC2_OVERPROV_P95_MAX = 25.0
 PERIODIC_AUTOCORR_MIN = 0.45
 
 
@@ -67,7 +74,7 @@ class WorkloadDetector:
     def analyze_findings(
         self,
         findings: Sequence[ResourceFinding],
-        metrics_map: Mapping[str, MetricSeries],
+        metrics_map: Mapping[str, Signals],
         *,
         observation_time: datetime | None = None,
         lookback_days: int | None = None,
@@ -81,16 +88,22 @@ class WorkloadDetector:
         def features(region: str, values: tuple[float, ...], threshold: float) -> SignalFeatures:
             return self.extract_features(values, threshold)
 
+        ids = {f.resource_id for f in findings}
+        if len(ids) != len(findings) or not metrics_map.keys() <= ids:
+            raise ValueError("Ambiguous resource or metric identity.")
         updated = []
         verdicts = []
         for finding in findings:
-            series = metrics_map.get(finding.resource_id)
-            quality = assess(finding, series, anchor, lookback_days)
-            verdict = self._classify(finding, series, quality, features)
+            group = signal_map(finding.resource_type, metrics_map.get(finding.resource_id))
+            evidence = assess_workload(finding, group, anchor, lookback_days)
+            quality = evidence.primary
+            series = group.get(quality.metric_name)
+            verdict = self._classify(finding, group, evidence, features)
             verdicts.append(verdict)
             metadata = finding.metadata.copy()
             metadata.pop("telemetry", None)
             metadata[QUALITY_KEY] = quality.projection()
+            metadata[WORKLOAD_KEY] = evidence.projection()
             if series is not None and (
                 quality.valid is not None or quality.state == State.UNAVAILABLE
             ):
@@ -119,23 +132,25 @@ class WorkloadDetector:
     def classify_resource(
         self,
         finding: ResourceFinding,
-        series: MetricSeries | None,
+        series: Signals,
         *,
         observation_time: datetime | None = None,
         lookback_days: int | None = None,
         _features=None,
     ) -> MLVerdict:
         """Check collection integrity before running hourly statistical models."""
-        quality = assess(
+        evidence = assess_workload(
             finding,
             series,
             observation_time if observation_time is not None else utc_now(),
             lookback_days,
         )
-        return self._classify(finding, series, quality, _features)
+        return self._classify(
+            finding, signal_map(finding.resource_type, series), evidence, _features
+        )
 
     def _classify(
-        self, finding: ResourceFinding, series: MetricSeries | None, quality: Quality, _features
+        self, finding: ResourceFinding, group: Mapping, evidence: WorkloadEvidence, _features
     ) -> MLVerdict:
         kind = finding.resource_type
         protection = protection_reason(finding)
@@ -148,21 +163,42 @@ class WorkloadDetector:
                 return self._defer(finding, protection, EvidenceStatus.PROTECTED)
             return self._classify_structural_resource(finding)
 
-        issue = quality.issue()
-        if issue or series is None:
-            verdict = self._defer(finding, issue or "Missing telemetry.")
-        else:
-            classify, threshold = {
-                ResourceType.EC2_INSTANCE: (self._classify_ec2, EC2_ZOMBIE_MEAN_MAX),
-                ResourceType.RDS_INSTANCE: (self._classify_rds, 0.05),
-                ResourceType.NAT_GATEWAY: (self._classify_nat_gateway, 1.0),
-            }[kind]
+        if not evidence.sufficient:
+            verdict = self._defer(finding, evidence.explanation())
+        elif kind == ResourceType.EC2_INSTANCE:
+            values = group[evidence.primary.metric_name].values
             features = (
-                _features(finding.region, tuple(series.values), threshold)
+                _features(finding.region, tuple(values), EC2_IDLE_PERCENT)
                 if _features
-                else self.extract_features(series.values, threshold)
+                else self.extract_features(values, EC2_IDLE_PERCENT)
             )
-            verdict = classify(finding, features)
+            network = [name for name in evidence.activity if name != evidence.primary.metric_name]
+            verdict = self._classify_ec2(finding, features, network)
+        else:
+            active = bool(evidence.activity)
+            detail = (
+                evidence.explanation()
+                if active
+                else (f"Zero activity across all required signals for {evidence.quiet_hours}h.")
+            )
+            if active and evidence.primary.metric_name not in evidence.activity:
+                detail += (
+                    f" Zero {evidence.primary.metric_name} alone cannot establish low activity."
+                )
+            if kind == ResourceType.RDS_INSTANCE:
+                detail += (
+                    " Instance activity can include maintenance or replication. Customer demand, "
+                    "capacity and recovery requirements remain unknown."
+                )
+            verdict = MLVerdict(
+                resource_id=finding.resource_id,
+                workload_pattern=WorkloadPattern.HEALTHY if active else WorkloadPattern.ZOMBIE,
+                recommended_action=ActionType.NO_ACTION,
+                evidence_status=EvidenceStatus.OBSERVED,
+                confidence_score=0.0,
+                idle_streak_hours=evidence.longest_quiet,
+                rationale=detail + " These observations cannot establish health or dependencies.",
+            )
         if kind == ResourceType.NAT_GATEWAY:
             endpoint = finding.metadata.get("has_s3_gateway_endpoint")
             verdict.rationale += (
@@ -234,6 +270,7 @@ class WorkloadDetector:
         self,
         finding: ResourceFinding,
         feat: SignalFeatures,
+        network: list[str],
     ) -> MLVerdict:
         has_weekly_seasonality = (
             feat.weekly_autocorr >= PERIODIC_AUTOCORR_MIN
@@ -273,7 +310,8 @@ class WorkloadDetector:
 
         # 2. Low utilization: sustained near-zero CPU, no seasonal periodicity, flat 7d forecast
         if (
-            feat.mean < EC2_ZOMBIE_MEAN_MAX
+            not network
+            and feat.mean < EC2_ZOMBIE_MEAN_MAX
             and feat.p95 < EC2_ZOMBIE_P95_MAX
             and feat.max_val < 10.0
             and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN
@@ -294,123 +332,28 @@ class WorkloadDetector:
                     f"Sustained low CPU (mean CPU {feat.mean:.2f}%, p95 "
                     f"{feat.p95:.2f}%, idle streak {feat.idle_streak_hours}h, weekly autocorr "
                     f"{feat.weekly_autocorr:.2f}). "
-                    "Workload dependencies and recovery needs are unverified."
+                    "No network traffic. Dependencies and recovery needs are unverified."
                 ),
             )
 
-        # 3. Over-provisioned steady workload: active but p95 stays below 25% CPU
-        if feat.p95 < EC2_OVERPROV_P95_MAX:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.OVER_PROVISIONED,
-                recommended_action=ActionType.NO_ACTION,
-                evidence_status=EvidenceStatus.OBSERVED,
-                confidence_score=0.84,
-                weekly_autocorr=feat.weekly_autocorr,
-                burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-                idle_streak_hours=feat.idle_streak_hours,
-                rationale=(
-                    f"Consistent low-ceiling utilization (mean CPU {feat.mean:.1f}%, "
-                    f"p95 {feat.p95:.1f}% < 25%). "
-                    "Memory demand and capacity requirements are unknown."
-                ),
-            )
-
+        traffic = (
+            f" Traffic observed on {', '.join(network)} blocks a low-activity conclusion."
+            if network
+            else " CPU did not meet the sustained low-activity criteria."
+        )
         return MLVerdict(
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.HEALTHY,
             recommended_action=ActionType.NO_ACTION,
             evidence_status=EvidenceStatus.OBSERVED,
-            confidence_score=0.90,
+            confidence_score=0.0,
             weekly_autocorr=feat.weekly_autocorr,
             burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
             idle_streak_hours=feat.idle_streak_hours,
             rationale=(
-                f"Healthy active utilization (mean CPU {feat.mean:.1f}%, p95 {feat.p95:.1f}%)."
+                f"Mean CPU {feat.mean:.1f}%, p95 {feat.p95:.1f}%.{traffic} "
+                "Health, memory demand and capacity requirements remain unknown."
             ),
-        )
-
-    def _classify_rds(
-        self,
-        finding: ResourceFinding,
-        feat: SignalFeatures,
-    ) -> MLVerdict:
-        # Zero database connections across the entire lookback window
-        if feat.max_val <= 0.0 and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.NO_ACTION,
-                evidence_status=EvidenceStatus.OBSERVED,
-                confidence_score=0.98,
-                weekly_autocorr=feat.weekly_autocorr,
-                burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-                idle_streak_hours=feat.idle_streak_hours,
-                rationale=(
-                    f"Zero DatabaseConnections recorded across {feat.idle_streak_hours}h "
-                    "lookback window. Dependencies and recovery needs remain unknown."
-                ),
-            )
-
-        if feat.p95 <= 3.0 and feat.idle_streak_hours >= EC2_BATCH_IDLE_STREAK_MIN:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.OVER_PROVISIONED,
-                recommended_action=ActionType.NO_ACTION,
-                evidence_status=EvidenceStatus.OBSERVED,
-                confidence_score=0.82,
-                weekly_autocorr=feat.weekly_autocorr,
-                burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-                idle_streak_hours=feat.idle_streak_hours,
-                rationale=(
-                    f"Low peak connection concurrency (p95={feat.p95:.1f} connections). "
-                    "Connections alone cannot establish capacity requirements."
-                ),
-            )
-
-        return MLVerdict(
-            resource_id=finding.resource_id,
-            workload_pattern=WorkloadPattern.HEALTHY,
-            recommended_action=ActionType.NO_ACTION,
-            evidence_status=EvidenceStatus.OBSERVED,
-            confidence_score=0.91,
-            weekly_autocorr=feat.weekly_autocorr,
-            burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-            idle_streak_hours=feat.idle_streak_hours,
-            rationale=f"Active RDS connection traffic (max={feat.max_val:.0f} connections).",
-        )
-
-    def _classify_nat_gateway(
-        self,
-        finding: ResourceFinding,
-        feat: SignalFeatures,
-    ) -> MLVerdict:
-        if feat.max_val <= 0.0 and feat.idle_streak_hours >= EC2_ZOMBIE_IDLE_STREAK_MIN:
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.ZOMBIE,
-                recommended_action=ActionType.NO_ACTION,
-                evidence_status=EvidenceStatus.OBSERVED,
-                confidence_score=0.98,
-                weekly_autocorr=feat.weekly_autocorr,
-                burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-                idle_streak_hours=feat.idle_streak_hours,
-                rationale=(
-                    f"Zero BytesOutToDestination across {feat.idle_streak_hours}h. "
-                    "Gateway dependencies are unknown."
-                ),
-            )
-
-        return MLVerdict(
-            resource_id=finding.resource_id,
-            workload_pattern=WorkloadPattern.HEALTHY,
-            recommended_action=ActionType.NO_ACTION,
-            evidence_status=EvidenceStatus.OBSERVED,
-            confidence_score=0.92,
-            weekly_autocorr=feat.weekly_autocorr,
-            burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-            idle_streak_hours=feat.idle_streak_hours,
-            rationale=f"Active NAT Gateway egress detected (peak {feat.max_val:.0f} bytes/hr).",
         )
 
     def _classify_structural_resource(self, finding: ResourceFinding) -> MLVerdict:

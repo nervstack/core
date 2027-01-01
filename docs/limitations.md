@@ -6,9 +6,15 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
 ## Evidence and recovery
 
 - **Telemetry.** Any missing hour, failed collection or stale window defers
-  classification. Even complete CPU, connection or egress data cannot prove
-  removal eligibility, spare capacity, a stop window or S3 traffic. The
-  legacy `zombie` label describes low activity on one signal.
+  classification if it affects any required metric. Complete hourly data
+  cannot establish a stop window, deletion eligibility or spare capacity.
+  EC2 memory, disk demand and effective network capacity remain unknown.
+  RDS CPU and storage activity can reflect maintenance, replication or
+  provider work. Zero connections cannot prove abandonment. NAT directions
+  can reflect related traffic. Never total these measurements for billing
+  or infer S3 use, route requirements or dependencies from them.
+  Historical primary-only findings retain their original labels with
+  unverified multi-metric context.
   Reports show quality at collection time. Missing or inconsistent summaries
   remain unverified even if stored points appear complete. Reports bound
   finding metadata parsing to 1,048,576 characters. Local records are
@@ -37,7 +43,10 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   providers. Reads may cost money and reveal tags, configuration or object keys.
   Unauthorized SDK follow-up operations also fail closed. Offline tests cover
   local enforcement. A limited lab demonstration does not validate other
-  accounts, permissions, endpoints or production workloads. CLI scans,
+  accounts, permissions, endpoints or production workloads. Three or four
+  CloudWatch queries per metered resource can raise monitoring charges.
+  The two-million-point guard limits planned hourly observations. It cannot
+  guarantee memory availability or limit actual billing. CLI scans,
   doctor and previews can contact AWS without `--demo`.
 - **Terraform.** Literal identifiers and names can be ambiguous. Matching
   does not establish account, region, state, module or instance identity.

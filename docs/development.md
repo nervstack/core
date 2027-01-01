@@ -69,6 +69,16 @@ and review these settings.
   describes query completion. Legacy series still mark sparse responses
   incomplete. New metric inputs must supply numeric samples and aware times.
   Naive legacy times cannot verify an observation.
+  The [registry](architecture.md#inventory-and-telemetry) defines the
+  primary returned by `metric_spec(kind)`. Use `metric_specs(kind)` for
+  all required signals or `metric_spec(kind, name)` for one. The fetcher
+  returns `metrics[resource_id][metric_name]`. Legacy detector and writer
+  calls can still supply a single primary series. It cannot satisfy the
+  multi-metric gate. `get_metric_series_for_resource(resource_id, scan_id,
+  metric_name=None)` defaults to that primary, even for older databases.
+  CLI JSON and API ranked findings add `workload_evidence` from reserved
+  version 1 `_workload_evidence` metadata. Absent or inconsistent summaries
+  stay unverified. Both reserved keys are removed from public metadata.
   `report --json` includes a `cost_scope` explanation. Existing spend fields
   retain their names and sum modeled finding costs within each scan or group.
 - **Overrides and exports.** CLI `--data-dir` or `NERVSTACK_DATA_DIR` selects
@@ -167,7 +177,8 @@ The advisory command reads all pins without installing untrusted projects.
 Also audit any additional packages already present in a reused environment.
 
 The default two-region example seeds
-14 days of metrics. The resource names and workload patterns are synthetic.
+14 days of metrics across 17 series (5,712 measurements). The resource
+names and workload patterns are synthetic. A longer window leaves gaps.
 Timestamps, scan IDs and Moto-generated identifiers vary. The default scan
 should report ten resources, three protected findings, three with insufficient
 evidence and four observations. Expect zero proposals and $0.00 actionable savings.
@@ -294,7 +305,7 @@ exhausting memory or disk. On Linux, for example,
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 timeout 450 python tools/benchmark.py --size 100
 timeout 450 python tools/benchmark.py --size 1000 --unique
-timeout 450 python tools/benchmark.py --size 5000 --dense
+timeout 450 python tools/benchmark.py --size 100 --dense
 ```
 
 Sizes are 100, 1000, 5000 and opt-in 10000. The mixed case meters one
@@ -311,8 +322,10 @@ repeated report queries, storage bytes and safety checks. Total includes
 an extra evidence-only pass. Classification always revalidates every
 series. Default traces repeat, so identical vectors benefit from per-scan
 feature reuse. `--unique` varies CPU signals per resource. Compare both
-before extrapolating. Fully metered 10,000 means 7.2 million points.
-This exceeded a local memory guard. The single DuckDB worker reduced peak
+before extrapolating. A dense group of five resources produces 17 series.
+At 720 hours per series, dense runs of 1,000 or more and mixed runs of
+5,000 or more exceed the 2,000,000-point collection guard and stop.
+Use smaller tiers without changing the guard. The single DuckDB worker reduced peak
 memory locally. It can limit throughput on larger queries. Compare both
 wall time and peak RSS on the intended host. Synthetic results cannot establish
 production capacity or relax the 15-minute preview expiry.

@@ -47,7 +47,10 @@ from nervstack.demo import SAMPLE_INFRA
 report = json.loads(Path("report.json").read_text())
 trend, = report["scan_trend"]
 assert trend["account_mode"] == "demo" and trend["total_monthly_spend_usd"] == 1260.99
-assert trend["total_potential_savings_usd"] == 0
+assert trend["total_potential_savings_usd"] == 0 and trend["telemetry_gaps"] == 0
+evidence = [r["workload_evidence"] for r in report["top_offenders"]]
+assert sum(e["sufficient_count"] for e in evidence) == 17
+assert any(e["activity_signals"] == ["ReadIOPS"] for e in evidence)
 assert Counter(r["evidence_status"] for r in report["top_offenders"]) == {
     "observed": 4, "protected": 3, "insufficient": 3,
 }

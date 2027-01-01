@@ -11,19 +11,20 @@ from typing import Any, TypeVar
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
-from nervstack.aws_runtime import MAX_PAGES
+from nervstack.aws_runtime import MAX_PAGES, AuthenticationError, ProviderError, provider_error
 from nervstack.config import Settings, get_settings
 from nervstack.scanners.base import AsyncScanRunner, create_boto_client, gather_scoped
 from nervstack.schemas import MetricSeries, ResourceFinding
 from nervstack.telemetry import (
-    _METRIC_SPECS,
     COMPLETED_LIMITATIONS,
-    HOURLY_PERIOD_SECONDS,
+    MetricMap,
     Reason,
     encode_issue,
+    metric_specs,
     utc,
     valid_value,
 )
+from nervstack.telemetry import HOURLY_PERIOD_SECONDS as HOURLY_PERIOD_SECONDS
 from nervstack.telemetry import MetricSpec as MetricSpec
 from nervstack.telemetry import metric_spec as metric_spec
 from nervstack.telemetry import telemetry_issue as telemetry_issue
@@ -33,6 +34,17 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 GET_METRIC_DATA_MAX_QUERIES = 500
+PAGE_POINTS = 100_800
+MAX_PLANNED_POINTS = 2_000_000
+Query = tuple[ResourceFinding, MetricSpec]
+
+
+def _merge(target: MetricMap, additions: MetricMap) -> None:
+    for key, group in additions.items():
+        existing = target.setdefault(key, {})
+        if existing.keys() & group.keys():
+            raise ProviderError("Conflicting CloudWatch metric associations.")
+        existing.update(group)
 
 
 def _chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -49,6 +61,9 @@ def _to_utc(ts: datetime) -> datetime:
 
 
 def _failure(exc: Exception, paged: bool = False) -> Reason:
+    error = provider_error(exc)
+    if isinstance(error, AuthenticationError):
+        raise error from None
     if isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in (
         "AccessDenied",
         "AccessDeniedException",
@@ -60,7 +75,7 @@ def _failure(exc: Exception, paged: bool = False) -> Reason:
 
 
 class CloudWatchMetricsFetcher:
-    """Fetches hourly CloudWatch time series in 500-query batches per region."""
+    """Fetch hourly CloudWatch series within the query and datapoint limits per region."""
 
     def __init__(
         self,
@@ -76,83 +91,102 @@ class CloudWatchMetricsFetcher:
         lookback_days: int | None = None,
         end_time: datetime | None = None,
         lakehouse: Any = None,
-    ) -> dict[str, MetricSeries]:
-        """Fetch aligned hourly MetricSeries keyed by resource_id across all regions."""
+    ) -> MetricMap:
+        """Plan every regional query before scheduling work. Never use the disk cache."""
         days = self.settings.lookback_days if lookback_days is None else lookback_days
+        if type(days) is not int or not 1 <= days <= 90:
+            raise ProviderError("Unsupported CloudWatch observation window.")
         anchor = _to_utc(end_time or datetime.now(UTC)).replace(minute=0, second=0, microsecond=0)
         start_time = anchor - timedelta(days=days)
-
-        # Inventory and persistence currently identify resources by ID alone.
-        # Do not cross regions or reuse a disk cache without a verified account.
-        counts = Counter(f.resource_id for f in findings)
-        by_region: dict[str, list[ResourceFinding]] = defaultdict(list)
-        for finding in findings:
-            if finding.resource_type in _METRIC_SPECS and counts[finding.resource_id] == 1:
-                by_region[finding.region].append(finding)
-
-        tasks = [
-            self.runner.run_blocking(
-                self._fetch_region_metrics,
-                region,
-                regional_findings,
-                start_time,
-                anchor,
+        count = sum(len(metric_specs(f.resource_type)) for f in findings)
+        if count * days * 24 > MAX_PLANNED_POINTS:
+            raise ProviderError(
+                "CloudWatch plan exceeds 2,000,000 hourly points. Select fewer regions "
+                "or a shorter supported observation window."
             )
-            for region, regional_findings in by_region.items()
-        ]
-        regional_maps = await gather_scoped(*tasks)
+        by_region: dict[str, list[Query]] = defaultdict(list)
+        seen = set()
+        for finding in findings:
+            if finding.resource_id in seen or finding.cloud_provider != "aws":
+                raise ProviderError("Ambiguous CloudWatch resource identity.")
+            seen.add(finding.resource_id)
+            for spec in metric_specs(finding.resource_type):
+                by_region[finding.region].append((finding, spec))
 
-        merged: dict[str, MetricSeries] = {}
-        for region_map in regional_maps:
-            merged.update(region_map)
+        tasks = []
+        offset = 0
+        for region, queries in by_region.items():
+            tasks.append(
+                self.runner.run_blocking(
+                    self._fetch_region_metrics, region, queries, start_time, anchor, offset
+                )
+            )
+            offset += len(queries)
+        merged: MetricMap = {}
+        for regional in await gather_scoped(*tasks):
+            _merge(merged, regional)
         return merged
 
     def _fetch_region_metrics(
         self,
         region: str,
-        findings: Sequence[ResourceFinding],
+        queries: Sequence[Query],
         start_time: datetime,
         end_time: datetime,
-    ) -> dict[str, MetricSeries]:
+        offset: int,
+    ) -> MetricMap:
+        results: MetricMap = {}
         try:
             client = create_boto_client("cloudwatch", region)
         except (BotoCoreError, ClientError, OSError) as exc:
+            reason = _failure(exc)
             logger.warning("CloudWatch unavailable in %s", region)
-            return {
-                f.resource_id: MetricSeries(
-                    resource_id=f.resource_id,
+            for finding, spec in queries:
+                series = MetricSeries(
+                    resource_id=finding.resource_id,
                     region=region,
-                    metric_name=_METRIC_SPECS[f.resource_type].metric_name,
-                    unit=_METRIC_SPECS[f.resource_type].unit,
-                    period_seconds=HOURLY_PERIOD_SECONDS,
+                    metric_name=spec.metric_name,
+                    unit=spec.unit,
+                    period_seconds=spec.period_seconds,
                     requested_start=start_time,
                     requested_end=end_time,
                     collection_complete=False,
-                    collection_issue=encode_issue(_failure(exc), 0),
+                    collection_issue=encode_issue(reason, 0),
                 )
-                for f in findings
-            }
-        results: dict[str, MetricSeries] = {}
+                _merge(results, {finding.resource_id: {spec.metric_name: series}})
+            return results
 
-        for batch in _chunked(findings, GET_METRIC_DATA_MAX_QUERIES):
-            batch_series = self._execute_batch(client, region, batch, start_time, end_time)
-            results.update(batch_series)
-
+        hours = (end_time - start_time) // timedelta(hours=1)
+        size = min(GET_METRIC_DATA_MAX_QUERIES, PAGE_POINTS // hours)
+        for batch in _chunked(queries, size):
+            _merge(
+                results, self._execute_batch(client, region, batch, start_time, end_time, offset)
+            )
+            offset += len(batch)
         return results
 
     def _execute_batch(
         self,
         client: BaseClient,
         region: str,
-        batch: Sequence[ResourceFinding],
+        batch: Sequence[Query],
         start_time: datetime,
         end_time: datetime,
-    ) -> dict[str, MetricSeries]:
+        offset: int = 0,
+    ) -> MetricMap:
         queries: list[dict[str, Any]] = []
         id_to_finding: dict[str, tuple[ResourceFinding, MetricSpec]] = {}
 
-        for idx, finding in enumerate(batch):
-            spec = _METRIC_SPECS[finding.resource_type]
+        hours = (end_time - start_time) // timedelta(hours=1)
+        if len(batch) > GET_METRIC_DATA_MAX_QUERIES or len(batch) * hours > PAGE_POINTS:
+            raise ProviderError("CloudWatch query batch exceeds its planned limits.")
+        for idx, (finding, spec) in enumerate(batch, offset):
+            if (
+                finding.cloud_provider != "aws"
+                or finding.region != region
+                or spec not in metric_specs(finding.resource_type)
+            ):
+                raise ProviderError("Unexpected CloudWatch query scope or specification.")
             # Query Id must strictly match ^[a-z][a-z0-9_]*$ (no hyphens from AWS IDs)
             query_id = f"q{idx}"
             id_to_finding[query_id] = (finding, spec)
@@ -167,7 +201,7 @@ class CloudWatchMetricsFetcher:
                                 {"Name": spec.dimension_name, "Value": finding.resource_id}
                             ],
                         },
-                        "Period": HOURLY_PERIOD_SECONDS,
+                        "Period": spec.period_seconds,
                         "Stat": spec.stat,
                         "Unit": spec.unit,
                     },
@@ -275,6 +309,7 @@ class CloudWatchMetricsFetcher:
                 if (
                     not progress
                     or not isinstance(next_token, str)
+                    or len(next_token) > 8192
                     or not next_token.strip()
                     or next_token in tokens
                 ):
@@ -287,7 +322,7 @@ class CloudWatchMetricsFetcher:
         except (KeyError, TypeError, AttributeError, OverflowError, ValueError):
             batch_issue = Reason.RESPONSE
 
-        aligned = {}
+        aligned: MetricMap = {}
         for qid, (finding, spec) in id_to_finding.items():
             samples = points[qid]
             issue = failures.get(qid) or batch_issue or issues.get(qid)
@@ -295,12 +330,12 @@ class CloudWatchMetricsFetcher:
                 issue = Reason.QUERY
             if not issue and len(samples) * timedelta(hours=1) != end_time - start_time:
                 issue = Reason.GAPS if samples else Reason.EMPTY
-            aligned[finding.resource_id] = MetricSeries(
+            series = MetricSeries(
                 resource_id=finding.resource_id,
                 region=region,
                 metric_name=spec.metric_name,
                 unit=spec.unit,
-                period_seconds=HOURLY_PERIOD_SECONDS,
+                period_seconds=spec.period_seconds,
                 requested_start=start_time,
                 requested_end=end_time,
                 collection_complete=issue is None,
@@ -314,4 +349,5 @@ class CloudWatchMetricsFetcher:
                 timestamps=list(samples),
                 values=list(samples.values()),
             )
+            _merge(aligned, {finding.resource_id: {spec.metric_name: series}})
         return aligned

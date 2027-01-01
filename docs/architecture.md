@@ -55,9 +55,9 @@ version and an explicit reader. The version does not apply to public reports.
 The AWS adapter shares bounded workers and pricing across the existing
 scanners. It rejects duplicate native IDs before CloudWatch queries and
 checks the full identity, metric, unit, period and window before handing
-`ResourceFinding` and `MetricSeries` to the AWS analysis path. The contracts
-can carry distinct metrics per resource. The current detector accepts one
-specified signal per supported kind. Pricing, commitment advice, classification
+`ResourceFinding` and `MetricSeries` to the AWS analysis path. Version 1 observations remain
+keyed by full identity and metric until validation. The detector receives
+a mapping from native ID to metric name to series. Pricing, commitment advice, classification
 rules and Terraform proposals remain AWS-specific. Workers shut down before
 the advisory reads and before leaving the authorized context.
 
@@ -171,15 +171,30 @@ produce warnings or empty results, so a finished scan can be incomplete.
 | `rds.py` | RDS DB instances filtered by status |
 | `network_s3.py` | NAT gateways and S3 endpoint context, active ELBv2 load balancers and target counts, S3 multipart observations, lifecycle status and collection gaps |
 
-`scanners/cloudwatch.py` groups queries by region, batches GetMetricData
-requests and asks for ascending timestamps. Each supported resource
-gets **one hourly signal**.
+The registry in `telemetry.py` fixes each 3,600-second CloudWatch query.
+The first listed signal per kind is the legacy primary.
 
-| Resource | Metric | Statistic |
-| --- | --- | --- |
-| EC2 | CPUUtilization | Average |
-| RDS | DatabaseConnections | Maximum |
-| NAT gateway | BytesOutToDestination | Sum |
+| Namespace and dimension | Required metrics | Statistic | Unit |
+| --- | --- | --- | --- |
+| [AWS/EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html) · InstanceId | CPUUtilization | Average | Percent |
+| AWS/EC2 · InstanceId | NetworkIn, NetworkOut | Sum | Bytes |
+| [AWS/RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-metrics.html) · DBInstanceIdentifier | DatabaseConnections | Maximum | Count |
+| AWS/RDS · DBInstanceIdentifier | CPUUtilization | Average | Percent |
+| AWS/RDS · DBInstanceIdentifier | ReadIOPS, WriteIOPS | Average | Count/Second |
+| [AWS/NATGateway](https://docs.aws.amazon.com/vpc/latest/userguide/metrics-dimensions-nat-gateway.html) · NatGatewayId | BytesOutToDestination, BytesInFromSource, BytesInFromDestination, BytesOutToSource | Sum | Bytes |
+
+`scanners/cloudwatch.py` plans all queries before sending work to regional
+workers. More than 2,000,000 planned points stops collection. Choose fewer
+regions or a shorter supported window. Each
+[GetMetricData](https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_GetMetricData.html)
+batch uses the smaller of 500 queries and 100,800 divided by expected hours,
+rounded down. A resource can span batches. Scan-local query IDs identify
+responses even when reordered. An unknown ID invalidates its batch. An
+individual denied query leaves other verified results available. Pagination
+remains subject to the page and modeled request limits. Retention allows one
+point per expected timestamp and counts duplicate readings as invalid evidence.
+Additional metrics can increase monitoring charges. These bounds guarantee
+neither a cost ceiling nor a particular memory footprint.
 
 A scan anchors collection at the start of the current UTC hour. The requested
 window ends there, exclusively. Every hour must have exactly one observation,
@@ -220,18 +235,41 @@ expected minus valid and `coverage` is valid divided by expected (0–1).
 Unknown quantities are null. A completed query can yield sparse or invalid
 samples. Duplicate hours, ordering errors or interrupted pagination can
 leave coverage at 1 while `suitable` remains false. No gaps are filled.
-Protection and proposal eligibility are evaluated separately.
+Percent accepts fractional values from 0 through 100. Bytes and Count
+require exact nonnegative integers through 2^53. Count/Second permits
+fractions within the same range. All measurements must be finite numbers.
+
+`assess_workload` runs the same quality check independently for each signal.
+The version 1 `workload_evidence` projection lists required and insufficient
+names, per-signal quality, sufficient count, activity signals, total joint quiet
+hours and the longest contiguous quiet interval. The verdict's
+`idle_streak_hours` retains the CPU streak for EC2 and uses the longest
+joint interval for RDS and NAT. `telemetry_gaps` counts affected resources
+once each, even if several signals failed. Activity names use only individually sufficient series.
+Joint quiet hours stay null without a complete aligned set. A quiet hour
+requires EC2 CPU at or below 2.5% with zero bytes in and out, or all zeros
+for RDS or NAT. Hours outside those thresholds identify activity signals.
+These descriptive counts supply no authority to change infrastructure.
 
 ## From observations to recommendations
 
-The detector computes peaks, idle runs, autocorrelation and Holt-Winters
-forecasts for valid windows. After identity and coverage checks, up to 64
+One insufficient signal makes workload behavior unknown. Recovery and
+policy protections still take precedence. For complete EC2 evidence, the
+detector computes CPU peaks, idle runs, autocorrelation and Holt-Winters
+forecasts. After identity and coverage checks, up to 64
 identical regional vectors and thresholds can reuse statistical features
 within one analysis. No verdicts or telemetry are shared between scans.
-A complete single signal supports an `observed` verdict, including low
-activity. The other current evidence states are `protected`, `insufficient`
-and `eligible`. Historical or unrecognized evidence can appear as `unverified`.
-There is no distinct Active verdict. A single signal is insufficient for action.
+
+The existing periodic CPU guard runs first. EC2 low activity requires mean
+CPU below 2.5%, p95 and forecast peak below 5%, maximum below 10%, at
+least 168 consecutive idle hours, weekly autocorrelation below 0.35 and
+zero traffic in both directions throughout. RDS and NAT require every
+reading to be zero throughout. A positive secondary signal blocks low
+activity even when the primary appears idle. No units are added together.
+The legacy `zombie` label means observed low activity. The compatibility
+label `healthy` conveys no assurance of health or capacity. These observations
+support at most `observed` status. Protected resources retain `protected`.
+Historical or unrecognized evidence can appear as `unverified`.
 The API and reports expose `evidence_status` and `rationale`. Only `eligible` findings
 can carry actionable savings. Policy checks include ignore tags, names,
 protected environments, per-patch cost and proposal count. They apply
@@ -266,6 +304,11 @@ bundle contains `patches.json`, `remediation.patch` and `PR_SUMMARY.md`.
 
 `storage/lakehouse.py` ingests scan metadata, findings, metrics, verdicts
 and patches into DuckDB and exports findings and metrics to Parquet.
+The metric key includes scan ID, resource ID, metric name and timestamp.
+The primary `_telemetry_quality` and combined `_workload_evidence` metadata
+are checked against actual series before writing and revalidated against
+the registry and scan window on read. Missing combined history stays
+unverified. Stored points cannot refresh or upgrade historical evidence.
 The writer streams Arrow batches per metric series with one DuckDB thread
 to limit peak memory. Re-ingesting a scan ID replaces the entire DuckDB
 snapshot atomically within the same mode. The next Parquet export checks

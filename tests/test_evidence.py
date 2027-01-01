@@ -45,6 +45,21 @@ def series() -> MetricSeries:
     return build_hourly_series("i-test", "CPUUtilization", "Percent", 168, "zero", END)
 
 
+def with_secondaries(finding, primary):
+    return {primary.metric_name: primary} | {
+        spec.metric_name: build_hourly_series(
+            finding.resource_id,
+            spec.metric_name,
+            spec.unit,
+            len(primary.values),
+            "zero",
+            primary.requested_end,
+            region=finding.region,
+        )
+        for spec in cloudwatch.metric_specs(finding.resource_type)[1:]
+    }
+
+
 def assert_insufficient(finding, series, lookback_days=7):
     detector = WorkloadDetector()
     detector.extract_features = Mock(side_effect=AssertionError("Unexpected ML work"))
@@ -135,7 +150,7 @@ def test_complete_hours_are_observations_only(instance, kind, metric, unit):
         series.values[1] = 0.0
     detector = WorkloadDetector()
     verdict = detector.classify_resource(
-        instance, series, observation_time=END + timedelta(minutes=59)
+        instance, with_secondaries(instance, series), observation_time=END + timedelta(minutes=59)
     )
     assert verdict.evidence_status == EvidenceStatus.OBSERVED
     assert verdict.workload_pattern == WorkloadPattern.ZOMBIE
@@ -143,7 +158,9 @@ def test_complete_hours_are_observations_only(instance, kind, metric, unit):
     assert_insufficient(instance, None)
     if unit == "Percent":
         series.values[84] = 4.0
-        verdict = detector.classify_resource(instance, series, observation_time=END)
+        verdict = detector.classify_resource(
+            instance, with_secondaries(instance, series), observation_time=END
+        )
         assert verdict.idle_streak_hours == 84 and verdict.workload_pattern != "zombie"
 
 
@@ -162,13 +179,19 @@ def collect(instance, *pages):
     client.get_metric_data.side_effect = pages
     fetcher = cloudwatch.CloudWatchMetricsFetcher(settings=Settings(demo_mode=True))
     try:
-        received = fetcher._execute_batch(client, instance.region, [instance], START, END)
+        received = fetcher._execute_batch(
+            client,
+            instance.region,
+            [(instance, cloudwatch.metric_spec(instance.resource_type))],
+            START,
+            END,
+        )
     finally:
         fetcher.runner.shutdown()
     request = client.get_metric_data.call_args.kwargs
     assert request["StartTime"] == START and request["EndTime"] == END
     assert request["MetricDataQueries"][0]["MetricStat"]["Unit"] == "Percent"
-    return received[instance.resource_id]
+    return received[instance.resource_id]["CPUUtilization"]
 
 
 @pytest.mark.parametrize(
@@ -239,9 +262,12 @@ async def test_no_cache_or_id_reuse(instance, series, monkeypatch):
     fetcher = cloudwatch.CloudWatchMetricsFetcher(settings=Settings(demo_mode=False))
     try:
         other = instance.model_copy(update={"region": "us-west-2"})
-        assert await fetcher.fetch_for_findings([instance, other], 7, END, cache) == {}
+        with pytest.raises(cloudwatch.ProviderError, match="Ambiguous"):
+            await fetcher.fetch_for_findings([instance, other], 7, END, cache)
         for _ in range(2):
-            assert await fetcher.fetch_for_findings([instance], 7, END, cache) == {"i-test": series}
+            group = (await fetcher.fetch_for_findings([instance], 7, END, cache))["i-test"]
+            assert group["CPUUtilization"] == series
+            assert not group["NetworkIn"].collection_complete
         assert client.get_metric_data.call_count == 2 and not cache.mock_calls
     finally:
         fetcher.runner.shutdown()
@@ -346,6 +372,7 @@ def test_feature_reuse_is_local_bounded_and_follows_validation(instance, series)
     }
     samples["i-2"].collection_complete = False
     samples["i-3"].values = [1.0] * 168
+    samples = {f.resource_id: with_secondaries(f, samples[f.resource_id]) for f in rows}
     rows[1].tags = {"Backup": "yes"}
     for repeat in (1, 2):
         _, verdicts = detector.analyze_findings(rows, samples, observation_time=END)

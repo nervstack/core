@@ -23,7 +23,7 @@ const types = {
 };
 const patterns = {
   zombie: "Low activity", periodic_batch: "Periodic batch",
-  over_provisioned: "Over-provisioned", healthy: "Healthy", unknown: "Unknown",
+  over_provisioned: "Over-provisioned", healthy: "Activity observed", unknown: "Unknown",
 };
 const statuses = {
   observed: ["Observed", "A workload observation alone cannot justify a change. Low activity may be intentional."],
@@ -661,14 +661,36 @@ function showDrawer(title, ...content) {
   drawer.scrollTop = 0;
 }
 
-function telemetrySummary(row) {
-  const q = row.telemetry_quality;
+function signalSummary(q) {
   if (!q || q.state === "unverified") return "Telemetry unverified · Coverage unknown";
   if (q.state === "not_applicable") return "Telemetry not applicable";
   const coverage = Number.isInteger(q.valid) && Number.isInteger(q.expected)
     ? q.valid + " of " + q.expected + " valid hours" : "Coverage unknown";
   const reason = q.suitable ? "" : " · " + q.reason.replaceAll("_", " ");
   return "Telemetry " + q.state + " · " + coverage + reason;
+}
+
+function telemetrySummary(row) {
+  const evidence = row.workload_evidence;
+  if (!evidence || evidence.state === "unverified") {
+    return "Multi-metric history unverified · Primary only · " + signalSummary(row.telemetry_quality);
+  }
+  if (evidence.state === "not_applicable") return "Telemetry not applicable";
+  return "Combined telemetry " + evidence.state + " · " + evidence.sufficient_count +
+    " of " + evidence.required_count + " sufficient · " + evidence.explanation;
+}
+
+function workloadDetails(row) {
+  const evidence = row.workload_evidence;
+  const content = element("div");
+  content.append(element("p", telemetrySummary(row)));
+  for (const metric of evidence?.metrics || []) {
+    content.append(element("p", metric.metric_name + " (" + metric.unit + ") · " + signalSummary(metric)));
+  }
+  if (Number.isInteger(evidence?.joint_quiet_hours)) {
+    content.append(element("p", "Joint quiet hours · " + evidence.joint_quiet_hours));
+  }
+  return content;
 }
 
 function investigate(row) {
@@ -678,7 +700,7 @@ function investigate(row) {
     facts([["Resource type", typeOf(row)[0]], ["Region", row.region], ["State", row.state],
       ["Tier", row.instance_type_or_tier], ["Workload pattern", pattern(row)], ["Evidence status", badge(row)],
       ["Modeled cost / mo", usd(row.monthly_cost_usd)], ["Actionable savings / mo", usd(row.estimated_monthly_savings_usd)]]),
-    element("p", telemetrySummary(row)),
+    workloadDetails(row),
     element("h3", "Evidence rationale"), element("p", row.rationale || "No rationale supplied."), context,
     element("h3", live ? "Recorded recommendation" : "Recommendation"), element("p", action(row)));
   if (live) {

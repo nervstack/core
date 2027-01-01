@@ -1,4 +1,4 @@
-"""AWS collection and the checked handoff to the single-signal AWS engine."""
+"""AWS collection and the checked handoff to the AWS workload detector."""
 
 from __future__ import annotations
 
@@ -27,17 +27,22 @@ from nervstack.providers.contracts import (
 )
 from nervstack.scanners.base import AsyncScanRunner, PricingCatalog, gather_scoped
 from nervstack.scanners.cloudwatch import (
-    HOURLY_PERIOD_SECONDS,
     CloudWatchMetricsFetcher,
     metric_spec,
-    telemetry_issue,
 )
 from nervstack.scanners.commitments import CommitmentAdvisor
 from nervstack.scanners.ec2_ebs import EC2EBSScanner
 from nervstack.scanners.network_s3 import NetworkS3Scanner
 from nervstack.scanners.rds import RDSScanner
 from nervstack.schemas import MetricSeries, MLVerdict, ResourceFinding, ResourceType
-from nervstack.telemetry import QUALITY_KEY, utc
+from nervstack.telemetry import (
+    QUALITY_KEY,
+    WORKLOAD_KEY,
+    MetricMap,
+    assess_workload,
+    metric_specs,
+    utc,
+)
 
 _active: ContextVar[Scope | None] = ContextVar("aws_collection_scope", default=None)
 DEMO = Scope(provider="aws", namespace="aws", authority="demo", synthetic=True)
@@ -145,7 +150,10 @@ def _finding(item: Resource, regions: list[str]) -> ResourceFinding:
         raise CollectionError("Incompatible AWS inventory.")
     metadata = item.attributes.copy()
     metadata.pop(QUALITY_KEY, None)
+    metadata.pop(WORKLOAD_KEY, None)
     metadata.pop("telemetry", None)
+    metadata.pop("telemetry_quality", None)
+    metadata.pop("workload_evidence", None)
     flags = ("inventory_complete", "enumeration_complete")
     if any(key in metadata and metadata[key] is not item.complete for key in flags):
         raise CollectionError("Conflicting inventory completeness.")
@@ -171,6 +179,15 @@ def _warning(w: runtime.ScanWarning) -> Issue:
     # Regional error codes can originate in an SDK response. Never pass through free text.
     code = w.code if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", w.code) else "INCOMPLETE"
     return Issue(scope=w.scope, code=code, message=w.message)
+
+
+def _window(started_at: datetime, settings: Settings) -> tuple[datetime, datetime]:
+    instant = utc(started_at)
+    if instant is None:
+        raise CollectionError("Invalid scan time.")
+    end = instant.replace(minute=0, second=0, microsecond=0)
+    start = end - timedelta(days=settings.lookback_days)
+    return start, end
 
 
 @dataclass
@@ -217,8 +234,12 @@ class AWSAdapter:
 
     async def observe(self, inventory: Inventory) -> Telemetry:
         _require_access(self.scope, self.settings)
-        # The existing fetcher keys by native ID. Reject ambiguity before any query.
+        # Reject ambiguity before assigning regional query IDs.
+        inventory = Inventory.model_validate(inventory)
+        if inventory.scope != self.scope:
+            raise CollectionError("Unexpected inventory scope.")
         by_id = _index(inventory, self.scope)
+        start, end = _window(self.started_at, self.settings)
         targets = [
             _finding(item, self.settings.aws_regions)
             for item in inventory.items
@@ -230,39 +251,50 @@ class AWSAdapter:
             targets, lookback_days=self.settings.lookback_days, end_time=self.started_at
         )
         observations = []
-        # Release each legacy vector as its normalized counterpart is built.
+        # Release regional vectors as the scoped observations are built.
         for key in tuple(metrics):
-            series = metrics.pop(key)
+            group = metrics.pop(key)
             item = by_id.get(key)
-            if (
-                item is None
-                or not isinstance(series, MetricSeries)
-                or series.model_fields_set.difference(MetricSeries.model_fields)
-                or not isinstance(series.timestamps, list)
-                or not isinstance(series.values, list)
-                or series.resource_id != key
-                or series.region != item.identity.location
-                or not {"unit", "period_seconds"} <= series.model_fields_set
-            ):
-                raise CollectionError("Unexpected CloudWatch identity or sampling information.")
-            observations.append(
-                Observation(
-                    identity=item.identity,
-                    source="cloudwatch",
-                    metric=series.metric_name,
-                    unit=series.unit,
-                    period_seconds=series.period_seconds,
-                    requested_start=series.requested_start,
-                    requested_end=series.requested_end,
-                    timestamps=tuple(series.timestamps),
-                    values=tuple(series.values),
-                    complete=series.collection_complete,
-                    issue=series.collection_issue,
+            if item is None or not isinstance(group, dict) or not group:
+                raise CollectionError("Unexpected CloudWatch resource.")
+            for name, series in group.items():
+                spec = metric_spec(ResourceType(item.identity.kind), name)
+                if (
+                    not spec
+                    or not isinstance(series, MetricSeries)
+                    or name != series.metric_name
+                    or series.unit != spec.unit
+                    or series.period_seconds != spec.period_seconds
+                    or series.model_fields_set.difference(MetricSeries.model_fields)
+                    or not isinstance(series.timestamps, list)
+                    or not isinstance(series.values, list)
+                    or len(series.values) > 24 * self.settings.lookback_days
+                    or len(series.timestamps) != len(series.values)
+                    or utc(series.requested_start) != start
+                    or utc(series.requested_end) != end
+                    or series.resource_id != key
+                    or series.region != item.identity.location
+                    or not {"unit", "period_seconds"} <= series.model_fields_set
+                ):
+                    raise CollectionError("Unexpected CloudWatch identity or sampling information.")
+                observations.append(
+                    Observation(
+                        identity=item.identity,
+                        source="cloudwatch",
+                        metric=series.metric_name,
+                        unit=series.unit,
+                        period_seconds=series.period_seconds,
+                        requested_start=series.requested_start,
+                        requested_end=series.requested_end,
+                        timestamps=tuple(series.timestamps),
+                        values=tuple(series.values),
+                        complete=series.collection_complete,
+                        issue=series.collection_issue,
+                    )
                 )
-            )
         issues = ()
         status = Status.COMPLETE if observations else Status.EMPTY
-        if len(observations) < len(targets):
+        if len(observations) < sum(len(metric_specs(f.resource_type)) for f in targets):
             status = Status.PARTIAL if observations else Status.FAILED
             issues = (Issue(scope="cloudwatch", code="UNAVAILABLE", message="Missing telemetry."),)
         elif any(not obs.complete for obs in observations):
@@ -294,7 +326,7 @@ def _index(inventory: Inventory, scope: Scope) -> dict[str, Resource]:
 @dataclass
 class AnalysisInputs:
     findings: list[ResourceFinding]
-    metrics: dict[str, MetricSeries]
+    metrics: MetricMap
     inventory_complete: bool
     warnings: list[dict[str, str]]
     gaps: int
@@ -307,7 +339,7 @@ def for_analysis(
     settings: Settings,
     started_at: datetime,
 ) -> AnalysisInputs:
-    """Only the existing AWS metric per kind can enter raw-ID reports."""
+    """Validate the full scoped identity before grouping by native ID and metric."""
     _require_access(scope, settings)
     try:
         inventory = Inventory.model_validate(inventory)
@@ -323,29 +355,26 @@ def for_analysis(
         raise CollectionError("Incompatible AWS collection.")
     by_id = _index(inventory, scope)
     findings = [_finding(item, settings.aws_regions) for item in inventory.items]
-    metrics = {}
-    instant = utc(started_at)
-    if instant is None:
-        raise CollectionError("Invalid scan time.")
-    end = instant.replace(minute=0, second=0, microsecond=0)
-    start = end - timedelta(days=settings.lookback_days)
+    metrics: MetricMap = {}
+    start, end = _window(started_at, settings)
     for obs in telemetry.items:
         key = obs.identity.native_id
-        spec = metric_spec(ResourceType(obs.identity.kind))
+        spec = metric_spec(obs.identity.kind, obs.metric)
         if (
             key not in by_id
             or by_id[key].identity != obs.identity
-            or key in metrics
+            or obs.metric in metrics.get(key, {})
+            or len(obs.values) > 24 * settings.lookback_days
             or obs.source != "cloudwatch"
             or not spec
             or obs.metric != spec.metric_name
             or obs.unit != spec.unit
-            or obs.period_seconds != HOURLY_PERIOD_SECONDS
+            or obs.period_seconds != spec.period_seconds
             or obs.requested_start != start
             or obs.requested_end != end
         ):
             raise CollectionError("Inconsistent CloudWatch evidence.")
-        metrics[key] = MetricSeries.model_validate(
+        metrics.setdefault(key, {})[obs.metric] = MetricSeries.model_validate(
             dict(
                 resource_id=key,
                 region=obs.identity.location,
@@ -361,8 +390,9 @@ def for_analysis(
             )
         )
     gaps = sum(
-        telemetry_issue(f, metrics.get(f.resource_id), started_at, settings.lookback_days)
-        is not None
+        not assess_workload(
+            f, metrics.get(f.resource_id), started_at, settings.lookback_days
+        ).sufficient
         for f in findings
         if metric_spec(f.resource_type)
     )

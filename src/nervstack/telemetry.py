@@ -1,6 +1,7 @@
 """Hourly evidence validation shared by collection, classification and reporting."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -11,48 +12,88 @@ from pydantic import BaseModel, ConfigDict, Field
 from nervstack.schemas import MetricSeries, ResourceFinding, ResourceType
 
 QUALITY_KEY = "_telemetry_quality"
+WORKLOAD_KEY = "_workload_evidence"
 HOURLY_PERIOD_SECONDS = 3600
+EC2_IDLE_PERCENT = 2.5
+MetricMap = dict[str, dict[str, MetricSeries]]
+Signals = Mapping[str, MetricSeries] | MetricSeries | None
 
 
 @dataclass(frozen=True)
 class MetricSpec:
-    """CloudWatch namespace, dimension, metric, and aggregation statistic."""
+    """The allowlisted unit selects the measurement rules in valid_value."""
 
+    kind: ResourceType
     namespace: str
     dimension_name: str
     metric_name: str
     stat: str
-    unit: str
+    unit: Literal["Percent", "Bytes", "Count", "Count/Second"]
+    role: Literal["primary", "secondary"]
+    period_seconds: int = HOURLY_PERIOD_SECONDS
 
 
-_METRIC_SPECS: dict[ResourceType, MetricSpec] = {
-    ResourceType.EC2_INSTANCE: MetricSpec(
-        namespace="AWS/EC2",
-        dimension_name="InstanceId",
-        metric_name="CPUUtilization",
-        stat="Average",
-        unit="Percent",
+def _signals(kind, namespace, dimension, *definitions) -> tuple[MetricSpec, ...]:
+    return tuple(
+        MetricSpec(
+            kind, namespace, dimension, name, stat, unit, "secondary" if index else "primary"
+        )
+        for index, (name, stat, unit) in enumerate(definitions)
+    )
+
+
+_METRIC_SPECS = {
+    ResourceType.EC2_INSTANCE: _signals(
+        ResourceType.EC2_INSTANCE,
+        "AWS/EC2",
+        "InstanceId",
+        ("CPUUtilization", "Average", "Percent"),
+        ("NetworkIn", "Sum", "Bytes"),
+        ("NetworkOut", "Sum", "Bytes"),
     ),
-    ResourceType.RDS_INSTANCE: MetricSpec(
-        namespace="AWS/RDS",
-        dimension_name="DBInstanceIdentifier",
-        metric_name="DatabaseConnections",
-        stat="Maximum",
-        unit="Count",
+    ResourceType.RDS_INSTANCE: _signals(
+        ResourceType.RDS_INSTANCE,
+        "AWS/RDS",
+        "DBInstanceIdentifier",
+        ("DatabaseConnections", "Maximum", "Count"),
+        ("CPUUtilization", "Average", "Percent"),
+        ("ReadIOPS", "Average", "Count/Second"),
+        ("WriteIOPS", "Average", "Count/Second"),
     ),
-    ResourceType.NAT_GATEWAY: MetricSpec(
-        namespace="AWS/NATGateway",
-        dimension_name="NatGatewayId",
-        metric_name="BytesOutToDestination",
-        stat="Sum",
-        unit="Bytes",
+    ResourceType.NAT_GATEWAY: _signals(
+        ResourceType.NAT_GATEWAY,
+        "AWS/NATGateway",
+        "NatGatewayId",
+        ("BytesOutToDestination", "Sum", "Bytes"),
+        ("BytesInFromSource", "Sum", "Bytes"),
+        ("BytesInFromDestination", "Sum", "Bytes"),
+        ("BytesOutToSource", "Sum", "Bytes"),
     ),
 }
 
 
-def metric_spec(kind: ResourceType) -> MetricSpec | None:
-    """Return the single supported CloudWatch signal for an inventory kind."""
-    return _METRIC_SPECS.get(kind)
+def metric_specs(kind: ResourceType) -> tuple[MetricSpec, ...]:
+    return _METRIC_SPECS.get(kind, ())
+
+
+def metric_spec(kind: ResourceType, name: str | None = None) -> MetricSpec | None:
+    """Default to the legacy primary signal."""
+    return next((s for s in metric_specs(kind) if name is None or s.metric_name == name), None)
+
+
+def signal_map(kind: ResourceType, signals: Signals) -> Mapping[str, MetricSeries]:
+    """Legacy single vectors occupy the primary slot and still require validation."""
+    if signals is None:
+        return {}
+    if isinstance(signals, MetricSeries):
+        primary = metric_spec(kind)
+        if primary:
+            return {primary.metric_name: signals}
+    elif isinstance(signals, Mapping) and signals.keys() <= {
+        spec.metric_name for spec in metric_specs(kind)
+    }:
+        return signals
+    raise ValueError("Unexpected metric association.")
 
 
 class State(StrEnum):
@@ -178,7 +219,11 @@ def _limitation(issue: str, retained: int) -> tuple[Reason, int, bool]:
 def valid_value(value: object, unit: str) -> bool:
     if type(value) not in (int, float) or not 0 <= value <= 2**53:
         return False
-    return value <= 100 if unit == "Percent" else value % 1 == 0
+    if unit == "Percent":
+        return value <= 100
+    if unit in ("Count", "Bytes"):
+        return value % 1 == 0
+    return unit == "Count/Second"
 
 
 def utc(value: object) -> datetime | None:
@@ -196,9 +241,13 @@ def assess(
     series: MetricSeries | None,
     observation_time: datetime,
     lookback_days: int | None = None,
+    *,
+    metric_name: str | None = None,
 ) -> Quality:
     """Count valid grid positions independently of order and collection success."""
-    spec = metric_spec(finding.resource_type)
+    spec = metric_spec(finding.resource_type, metric_name)
+    if not spec and metric_specs(finding.resource_type):
+        return Quality(reason=Reason.IDENTITY)
     if not spec:
         return Quality(reason=Reason.NO_SIGNAL)
     facts = dict(metric_name=spec.metric_name, unit=spec.unit, period_seconds=HOURLY_PERIOD_SECONDS)
@@ -266,7 +315,7 @@ def assess(
     if (
         stop != end
         or (start is not None and supplied != start)
-        or duration.days <= 0
+        or not 1 <= duration.days <= 90
         or duration.seconds
         or duration.microseconds
     ):
@@ -326,13 +375,15 @@ def telemetry_issue(
     return assess(finding, series, observation_time, lookback_days).issue()
 
 
-def recorded_quality(raw: object, kind: str, started_at: datetime, days: int | None) -> dict:
+def _recorded(
+    raw: object, kind: str, started_at: datetime, days: int | None, name: str | None = None
+) -> Quality:
     """Reconstruct only allowlisted report facts, never an input to analysis."""
-    unknown = Quality(reason=Reason.HISTORY).projection()
-    if not isinstance(raw, dict) or raw.keys() != unknown.keys():
+    unknown = Quality(reason=Reason.HISTORY)
+    if not isinstance(raw, dict) or raw.keys() != unknown.projection().keys():
         return unknown
     try:
-        spec = metric_spec(ResourceType(kind))
+        spec = metric_spec(ResourceType(kind), name)
         reason = Reason(raw["reason"])
         if spec is None:
             quality = Quality(reason=Reason.NO_SIGNAL)
@@ -366,6 +417,8 @@ def recorded_quality(raw: object, kind: str, started_at: datetime, days: int | N
                     Reason.COMPLETE if valid == expected else Reason.GAPS if valid else Reason.EMPTY
                 ):
                     return unknown
+            elif reason in (Reason.QUERY, Reason.RESPONSE) and complete is True:
+                return unknown
             elif reason == Reason.SHORT or (
                 (quality.state == State.UNAVAILABLE or reason == Reason.PARTIAL)
                 and complete is not False
@@ -373,10 +426,180 @@ def recorded_quality(raw: object, kind: str, started_at: datetime, days: int | N
                 return unknown
         safe = quality.projection()
         if all(type(raw[k]) is type(v) and raw[k] == v for k, v in safe.items()):
-            return safe
+            return quality
     except (ValueError, TypeError, OverflowError):
         pass
     return unknown
+
+
+def recorded_quality(raw: object, kind: str, started_at: datetime, days: int | None) -> dict:
+    return _recorded(raw, kind, started_at, days).projection()
+
+
+@dataclass(frozen=True)
+class WorkloadEvidence:
+    qualities: tuple[Quality, ...]
+    activity: tuple[str, ...] = ()
+    quiet_hours: int | None = None
+    longest_quiet: int | None = None
+
+    @property
+    def primary(self) -> Quality:
+        return self.qualities[0] if self.qualities else Quality(reason=Reason.NO_SIGNAL)
+
+    @property
+    def sufficient(self) -> bool:
+        return bool(self.qualities) and all(q.suitable for q in self.qualities)
+
+    def explanation(self) -> str:
+        if not self.qualities:
+            return "No behavioral signals required."
+        if not self.sufficient:
+            gaps = ", ".join(
+                f"{q.metric_name} ({q.reason.value.replace('_', ' ')})"
+                for q in self.qualities
+                if not q.suitable
+            )
+            return f"Insufficient telemetry for workload analysis. Check {gaps}."
+        if self.activity:
+            return f"Activity observed on {', '.join(self.activity)}."
+        return "All required signals stayed within quiet thresholds."
+
+    def projection(self) -> dict:
+        names = [q.metric_name for q in self.qualities]
+        gaps = [q.metric_name for q in self.qualities if not q.suitable]
+        return {
+            "version": 1,
+            "state": "not_applicable"
+            if not names
+            else "sufficient"
+            if self.sufficient
+            else "insufficient",
+            "required_metrics": names,
+            "required_count": len(names),
+            "sufficient_count": len(names) - len(gaps),
+            "insufficient_metrics": gaps,
+            "sufficient": self.sufficient,
+            "metrics": [q.projection() for q in self.qualities],
+            "activity_signals": list(self.activity),
+            "joint_quiet_hours": self.quiet_hours,
+            "longest_joint_quiet_hours": self.longest_quiet,
+            "explanation": self.explanation(),
+        }
+
+
+def assess_workload(
+    finding: ResourceFinding,
+    signals: Signals,
+    observation_time: datetime,
+    lookback_days: int | None = None,
+) -> WorkloadEvidence:
+    kind = finding.resource_type
+    group = signal_map(kind, signals)
+    qualities = []
+    activity = []
+    thresholds = []
+    for spec in metric_specs(kind):
+        name = spec.metric_name
+        series = group.get(name)
+        quality = assess(finding, series, observation_time, lookback_days, metric_name=name)
+        qualities.append(quality)
+        # Legacy callers can omit days. Anchor subsequent checks to the same grid.
+        if lookback_days is None and quality.expected:
+            lookback_days = quality.expected // 24
+        threshold = (
+            EC2_IDLE_PERCENT
+            if (kind == ResourceType.EC2_INSTANCE and spec.role == "primary")
+            else 0
+        )
+        thresholds.append(threshold)
+        if quality.suitable and series is not None and max(series.values) > threshold:
+            activity.append(name)
+    quiet = longest = None
+    if qualities and all(q.suitable for q in qualities):
+        # Each vector covers every ordered hour of the same explicit UTC interval.
+        vectors = [group[q.metric_name].values for q in qualities]
+        quiet = longest = streak = 0
+        for hour in zip(*vectors, strict=True):
+            if all(v <= limit for v, limit in zip(hour, thresholds, strict=True)):
+                quiet += 1
+                streak += 1
+                longest = max(longest, streak)
+            else:
+                streak = 0
+    return WorkloadEvidence(tuple(qualities), tuple(activity), quiet, longest)
+
+
+def recorded_workload(
+    raw: object, kind: str, started: datetime, days: int | None, primary: dict
+) -> dict:
+    """Rebuild only consistent bounded history. Never infer evidence from stored points."""
+    unknown = {
+        "version": 1,
+        "state": "unverified",
+        "sufficient": False,
+        "required_metrics": None,
+        "required_count": None,
+        "sufficient_count": None,
+        "insufficient_metrics": None,
+        "metrics": [],
+        "activity_signals": None,
+        "joint_quiet_hours": None,
+        "longest_joint_quiet_hours": None,
+        "explanation": "Multi-metric history unverified. Only primary quality may be available.",
+    }
+    if not isinstance(raw, dict):
+        return unknown
+    try:
+        specs = metric_specs(ResourceType(kind))
+        rows, active, quiet = raw["metrics"], raw["activity_signals"], raw["joint_quiet_hours"]
+        if not isinstance(rows, list) or len(rows) != len(specs):
+            return unknown
+        qualities = tuple(
+            _recorded(row, kind, started, days, spec.metric_name)
+            for row, spec in zip(rows, specs, strict=True)
+        )
+        if any(q.reason == Reason.HISTORY for q in qualities):
+            return unknown
+        if not isinstance(active, list) or len(active) > len(specs):
+            return unknown
+        if active != [q.metric_name for q in qualities if q.suitable and q.metric_name in active]:
+            return unknown
+        longest = raw["longest_joint_quiet_hours"]
+        evidence = WorkloadEvidence(qualities, tuple(active), quiet, longest)
+        if evidence.primary.projection() != primary:
+            return unknown
+        if evidence.sufficient:
+            expected = evidence.primary.expected
+            if type(quiet) is not int or not 0 <= quiet <= expected:
+                return unknown
+            if bool(active) != (quiet < expected):
+                return unknown
+            # Each active hour can separate at most two runs of quiet hours.
+            if type(longest) is not int or not 0 <= longest <= quiet:
+                return unknown
+            if longest * (expected - quiet + 1) < quiet:
+                return unknown
+        elif quiet is not None or longest is not None:
+            return unknown
+        safe = evidence.projection()
+        if raw.keys() == safe.keys() and all(
+            type(raw[key]) is type(value) and raw[key] == value for key, value in safe.items()
+        ):
+            return safe
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return unknown
+
+
+def describe_workload(data: dict) -> str:
+    count = data["required_count"]
+    if not count:
+        return data["explanation"]
+    return (
+        f"Combined telemetry {data['state']} "
+        f"({data['sufficient_count']}/{count} sufficient). {data['explanation']}"
+    )
 
 
 def describe(data: dict) -> str:

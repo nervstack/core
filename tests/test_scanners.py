@@ -22,6 +22,7 @@ from nervstack.scanners.ec2_ebs import EC2EBSScanner
 from nervstack.scanners.network_s3 import NetworkS3Scanner
 from nervstack.scanners.rds import RDSScanner
 from nervstack.schemas import ResourceType
+from tests.test_evidence import with_secondaries
 
 
 @pytest.fixture
@@ -183,7 +184,9 @@ def test_cloudwatch_fetcher_batching_and_chronological_order(
 ) -> None:
     """Verify batched GetMetricData alignment, sorting, and workload signal fidelity."""
 
-    async def _run_pipeline() -> tuple[int, dict[str, list[float]], dict[str, list[datetime]]]:
+    async def _run_pipeline() -> tuple[
+        int, dict[str, list[float]], dict[tuple[str, str], list[datetime]]
+    ]:
         ec2, rds, net = await asyncio.gather(
             EC2EBSScanner(settings=demo_settings).scan_all_regions(),
             RDSScanner(settings=demo_settings).scan_all_regions(),
@@ -193,14 +196,18 @@ def test_cloudwatch_fetcher_batching_and_chronological_order(
         series_map = await CloudWatchMetricsFetcher(settings=demo_settings).fetch_for_findings(
             all_findings, lookback_days=14, end_time=seeded_aws.metric_end
         )
-        vals = {rid: s.values for rid, s in series_map.items()}
-        times = {rid: s.timestamps for rid, s in series_map.items()}
+        vals = {rid: next(iter(group.values())).values for rid, group in series_map.items()}
+        times = {
+            (rid, name): s.timestamps
+            for rid, group in series_map.items()
+            for name, s in group.items()
+        }
         return len(all_findings), vals, times
 
     total_findings, values_map, times_map = asyncio.run(_run_pipeline())
 
     assert total_findings == 10
-    assert len(values_map) == 5
+    assert len(values_map) == 5 and len(times_map) == 17
 
     # Verify ascending chronological timestamps across every returned series
     for timestamps in times_map.values():
@@ -449,7 +456,7 @@ def test_rds_recovery_metadata(demo_settings, key, value):
     }
     (db,) = RDSScanner(settings=demo_settings)._fetch_db_instances(client, "us-east-1")
     signal = build_hourly_series("db", "DatabaseConnections", "Count", 168, "zero")
-    verdict = WorkloadDetector().classify_resource(db, signal)
+    verdict = WorkloadDetector().classify_resource(db, with_secondaries(db, signal))
     assert verdict.evidence_status == "protected" and verdict.recommended_action == "no_action"
     assert verdict.idle_streak_hours == 168
 

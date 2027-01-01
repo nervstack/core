@@ -15,7 +15,7 @@ from nervstack.ml.detector import WorkloadDetector
 from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher, telemetry_issue
 from nervstack.schemas import MetricSeries, ResourceFinding, ScanReport
 from nervstack.storage.lakehouse import FinOpsLakehouse
-from nervstack.telemetry import QUALITY_KEY, assess
+from nervstack.telemetry import QUALITY_KEY, assess, metric_spec
 from tests.test_evidence import END, START, collect, result
 
 
@@ -143,11 +143,17 @@ def test_independent_query_results(cpu, series):
     }
     fetcher = CloudWatchMetricsFetcher(settings=Settings(demo_mode=True))
     try:
-        metrics = fetcher._execute_batch(client, cpu.region, [cpu, other], START, END)
+        metrics = fetcher._execute_batch(
+            client,
+            cpu.region,
+            [(f, metric_spec(f.resource_type)) for f in (cpu, other)],
+            START,
+            END,
+        )
     finally:
         fetcher.runner.shutdown()
-    assert check(cpu, metrics[cpu.resource_id], "partial")["coverage"] == 1
-    assert assess(other, metrics[other.resource_id], END, 7).suitable
+    assert check(cpu, metrics[cpu.resource_id]["CPUUtilization"], "partial")["coverage"] == 1
+    assert assess(other, metrics[other.resource_id]["CPUUtilization"], END, 7).suitable
     assert (
         check(
             cpu, collect(cpu, {"MetricDataResults": [result(series, Id="unexpected")]}), "invalid"

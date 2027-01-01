@@ -28,6 +28,7 @@ from nervstack.scanners import cloudwatch
 from nervstack.scanners.base import AsyncScanRunner
 from nervstack.schemas import ResourceFinding, ScanReport
 from nervstack.storage.lakehouse import FinOpsLakehouse
+from nervstack.telemetry import assess_workload, metric_specs
 
 END = datetime(2026, 10, 1, tzinfo=UTC)
 HOURS = 720
@@ -118,7 +119,9 @@ class Provider:
                 i = int(rid.split("-")[1])
                 slot = i % (5 if self.dense else 20)
                 offset = i / 10000 if self.unique else (i // 20 % 4) / 10
-                if slot == 0:
+                if slot < 3 and q["MetricStat"]["Unit"] == "Bytes":
+                    values = [1 if slot == 2 else 0] * len(stamps)
+                elif slot == 0:
                     values = [50 + h % 9 + offset for h in range(start, stop)]
                 elif slot == 1:
                     values = [90 if h % 168 < 3 else 1 + offset for h in range(start, stop)]
@@ -149,7 +152,9 @@ async def collect(rows, settings, provider):
     fetcher = cloudwatch.CloudWatchMetricsFetcher(runner, settings)
     try:
         with patch.object(cloudwatch, "create_boto_client", return_value=provider):
-            interrupted = (await fetcher.fetch_for_findings(rows[:1], 30, END))["r-0"]
+            interrupted = (await fetcher.fetch_for_findings(rows[:1], 30, END))["r-0"][
+                "CPUUtilization"
+            ]
             if interrupted.collection_complete or len(interrupted.values) != 180:
                 raise RuntimeError("Interrupted collection was not retained as incomplete")
             provider.fail = False
@@ -189,10 +194,11 @@ def run(size, unique=False, dense=False):
             rows = inventory(size, workspace, dense)
         with measure("provider"):
             series = asyncio.run(collect(rows, settings, provider))
-        points = sum(len(s.values) for s in series.values())
+        points = sum(len(s.values) for group in series.values() for s in group.values())
+        planned = sum(len(metric_specs(f.resource_type)) for f in rows)
         with measure("evidence_only"):
             invalid = sum(
-                cloudwatch.telemetry_issue(f, series[f.resource_id], END, 30) is not None
+                not assess_workload(f, series[f.resource_id], END, 30).sufficient
                 for f in rows
                 if f.resource_id in series
             )
@@ -209,6 +215,7 @@ def run(size, unique=False, dense=False):
         report = ScanReport(
             scan_id="synthetic",
             started_at=END,
+            lookback_days=30,
             completed_at=END,
             findings=findings,
             verdicts=verdicts,
@@ -231,7 +238,7 @@ def run(size, unique=False, dense=False):
         evidence = Counter(v.evidence_status for v in verdicts)
         if not (
             len(rows) == counts["findings"] == counts["verdicts"] == size
-            and counts["metrics"] == points == metered * HOURS
+            and counts["metrics"] == points == planned * HOURS
             and invalid == metered // 5
             and evidence["observed"] == metered - invalid
             and len(proposals) == evidence["eligible"] == expected
@@ -256,6 +263,8 @@ def run(size, unique=False, dense=False):
         unique_cpu=unique,
         metered=metered,
         hours=HOURS,
+        metric_series=sum(map(len, series.values())),
+        expected_points=planned * HOURS,
         points=points,
         requests=provider.requests,
         pages=provider.pages,

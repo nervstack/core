@@ -18,7 +18,8 @@ from botocore.httpsession import URLLib3Session
 from moto import mock_aws, settings
 
 from nervstack.aws_runtime import exclusive_aws_access
-from nervstack.schemas import MetricSeries
+from nervstack.schemas import MetricSeries, ResourceType
+from nervstack.telemetry import metric_specs
 
 T = TypeVar("T")
 
@@ -184,7 +185,7 @@ def _seed_aws_resources(seed: int, end_time: datetime | None = None) -> SeededEn
     cw_primary = session.client("cloudwatch", region_name=PRIMARY_REGION)
     cw_secondary = session.client("cloudwatch", region_name=SECONDARY_REGION)
 
-    # 1. Primary region VPC + Subnet + EIP + Idle NAT Gateway
+    # 1. Primary region VPC + Subnet + EIP + NAT gateway with return traffic
     vpc_id = ec2_primary.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
     subnet_id = ec2_primary.create_subnet(VpcId=vpc_id, CidrBlock="10.0.1.0/24")["Subnet"][
         "SubnetId"
@@ -300,7 +301,7 @@ def _seed_aws_resources(seed: int, end_time: datetime | None = None) -> SeededEn
         )["SnapshotId"]
         stale_snapshots.append(snap_id)
 
-    # 6. Idle db.r5.xlarge RDS PostgreSQL instance
+    # 6. RDS PostgreSQL instance with reads and no client connections
     rds_id = "legacy-reporting-postgres"
     rds_primary.create_db_instance(
         DBInstanceIdentifier=rds_id,
@@ -319,52 +320,12 @@ def _seed_aws_resources(seed: int, end_time: datetime | None = None) -> SeededEn
     # 7. Publish 14-day (336h) hourly CloudWatch metrics (max window accepted by PutMetricData)
     cw_hours = CLOUDWATCH_MAX_DAYS * 24
     now = (end_time or datetime.now(UTC)).astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-    total_points = 0
-
-    total_points += _publish_metric_series(
-        cw_primary,
-        "AWS/EC2",
-        "InstanceId",
-        build_hourly_series(
-            zombie_1_id, "CPUUtilization", "Percent", cw_hours, "zombie", now, seed
-        ),
-    )
-    total_points += _publish_metric_series(
-        cw_secondary,
-        "AWS/EC2",
-        "InstanceId",
-        build_hourly_series(
-            zombie_2_id,
-            "CPUUtilization",
-            "Percent",
-            cw_hours,
-            "zombie",
-            now,
-            seed + 1,
-            SECONDARY_REGION,
-        ),
-    )
-    total_points += _publish_metric_series(
-        cw_primary,
-        "AWS/EC2",
-        "InstanceId",
-        build_hourly_series(
-            batch_id, "CPUUtilization", "Percent", cw_hours, "periodic_batch", now, seed + 2
-        ),
-    )
-    total_points += _publish_metric_series(
-        cw_primary,
-        "AWS/NATGateway",
-        "NatGatewayId",
-        build_hourly_series(
-            nat_gateway_id, "BytesOutToDestination", "Bytes", cw_hours, "zero", now, seed
-        ),
-    )
-    total_points += _publish_metric_series(
-        cw_primary,
-        "AWS/RDS",
-        "DBInstanceIdentifier",
-        build_hourly_series(rds_id, "DatabaseConnections", "Count", cw_hours, "zero", now, seed),
+    clients = {PRIMARY_REGION: cw_primary, SECONDARY_REGION: cw_secondary}
+    total_points = sum(
+        _publish_metric_series(clients[series.region], spec.namespace, spec.dimension_name, series)
+        for spec, series in _demo_signals(
+            zombie_1_id, zombie_2_id, batch_id, nat_gateway_id, rds_id, cw_hours, now, seed
+        )
     )
 
     return SeededEnvironment(
@@ -380,6 +341,32 @@ def _seed_aws_resources(seed: int, end_time: datetime | None = None) -> SeededEn
     )
 
 
+def _demo_signals(first, second, batch, nat, db, hours, end, seed):
+    for index, (key, kind, region, pattern, active) in enumerate(
+        (
+            (first, ResourceType.EC2_INSTANCE, PRIMARY_REGION, "zombie", None),
+            (second, ResourceType.EC2_INSTANCE, SECONDARY_REGION, "zombie", "NetworkIn"),
+            (batch, ResourceType.EC2_INSTANCE, PRIMARY_REGION, "periodic_batch", "NetworkOut"),
+            (nat, ResourceType.NAT_GATEWAY, PRIMARY_REGION, "zero", "BytesInFromDestination"),
+            (db, ResourceType.RDS_INSTANCE, PRIMARY_REGION, "zero", "ReadIOPS"),
+        )
+    ):
+        for spec in metric_specs(kind):
+            series = build_hourly_series(
+                key,
+                spec.metric_name,
+                spec.unit,
+                hours,
+                pattern if spec.role == "primary" else "zero",
+                end,
+                seed + index,
+                region,
+            )
+            if spec.metric_name == active:
+                series.values[-1] = 0.25 if spec.unit == "Count/Second" else 4096
+            yield spec, series
+
+
 def generate_30day_demo_metrics(
     env: SeededEnvironment,
     lookback_days: int = 30,
@@ -387,36 +374,17 @@ def generate_30day_demo_metrics(
 ) -> list[MetricSeries]:
     """Generate full 30-day (720h) MetricSeries vectors for ML seasonality analysis."""
     hours = lookback_days * 24
-    now = datetime.now(UTC)
     return [
-        build_hourly_series(
-            env.zombie_instance_ids[0], "CPUUtilization", "Percent", hours, "zombie", now, seed
-        ),
-        build_hourly_series(
-            env.zombie_instance_ids[1],
-            "CPUUtilization",
-            "Percent",
-            hours,
-            "zombie",
-            now,
-            seed + 1,
-            SECONDARY_REGION,
-        ),
-        build_hourly_series(
+        series
+        for _, series in _demo_signals(
+            *env.zombie_instance_ids,
             env.batch_instance_id,
-            "CPUUtilization",
-            "Percent",
+            env.nat_gateway_id,
+            env.rds_instance_id,
             hours,
-            "periodic_batch",
-            now,
-            seed + 2,
-        ),
-        build_hourly_series(
-            env.nat_gateway_id, "BytesOutToDestination", "Bytes", hours, "zero", now, seed
-        ),
-        build_hourly_series(
-            env.rds_instance_id, "DatabaseConnections", "Count", hours, "zero", now, seed
-        ),
+            env.metric_end or datetime.now(UTC),
+            seed,
+        )
     ]
 
 
@@ -425,12 +393,12 @@ if __name__ == "__main__":
         print("Synthetic AWS demo")
         series_30d = generate_30day_demo_metrics(seeded)
         print("Regions:", seeded.regions)
-        print("Zombie EC2 IDs:", seeded.zombie_instance_ids)
+        print("Low CPU EC2 IDs:", seeded.zombie_instance_ids)
         print("Sunday Batch EC2 ID:", seeded.batch_instance_id)
         print("Unattached EBS IDs:", seeded.unattached_volume_ids)
         print("Stale Snapshot IDs:", seeded.stale_snapshot_ids)
-        print("Idle NAT Gateway ID:", seeded.nat_gateway_id)
-        print("Idle RDS ID:", seeded.rds_instance_id)
+        print("NAT gateway ID:", seeded.nat_gateway_id)
+        print("RDS ID:", seeded.rds_instance_id)
         print("CloudWatch points published (14d):", seeded.total_metric_points_published)
         print(
             "30-day ML series generated:",

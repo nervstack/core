@@ -51,6 +51,8 @@ if (
     or scan["total_potential_savings_usd"] != 0
     or scan["total_monthly_spend_usd"] != 1260.99
     or scan["patches"]
+    or scan["telemetry_gaps"] != 0
+    or sum(row["workload_evidence"]["sufficient_count"] for row in scan["offenders"]) != 17
     or Counter(row["evidence_status"] for row in scan["offenders"])
     != {"protected": 3, "insufficient": 3, "observed": 4}
 ):

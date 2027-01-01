@@ -17,6 +17,7 @@ from nervstack.ml.detector import WorkloadDetector
 from nervstack.scanners.base import AsyncScanRunner
 from nervstack.schemas import ActionType, MetricSeries, ResourceFinding, ResourceType
 from nervstack.storage.lakehouse import FinOpsLakehouse
+from tests.test_evidence import with_secondaries
 
 
 def test_tolerant_runner_and_metric_ttl_cache(tmp_path: Path) -> None:
@@ -110,7 +111,7 @@ def test_gp2_upgrade_and_nat_s3_endpoint_hcl_patches(
     )
     nat_series.values = [50_000.0] * 168
     findings, verdicts = WorkloadDetector().analyze_findings(
-        [gp2_volume, nat], {"nat-active01": nat_series}, observation_time=now
+        [gp2_volume, nat], {"nat-active01": with_secondaries(nat, nat_series)}, observation_time=now
     )
     assert verdicts[0].recommended_action == ActionType.UPGRADE_GP3
     assert verdicts[1].recommended_action == ActionType.NO_ACTION

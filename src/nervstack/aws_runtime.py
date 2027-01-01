@@ -466,6 +466,11 @@ def live_access(
                 _operation.reset(token)
 
 
+def modeled_requests() -> int | None:
+    operation = _operation.get()
+    return operation.requests if operation else None
+
+
 def operation_notes() -> list[str]:
     operation = _operation.get()
     return sorted(operation.notes) if operation else []

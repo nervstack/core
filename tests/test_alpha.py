@@ -1197,4 +1197,73 @@ def test_guided_telemetry_failure_and_history(guided, provider):
         (cpu,) = (r for r in report["offenders"] if r["resource_type"] == "ec2_instance")
         assert cpu["telemetry_quality"]["reason"] == "permission_denied"
         assert cpu["telemetry_quality"]["coverage"] is None
+        evidence = cpu["workload_evidence"]
+        assert evidence["required_count"] == 3 and evidence["sufficient_count"] == 0
+        assert evidence["joint_quiet_hours"] is None
+        assert all(q["reason"] == "permission_denied" for q in evidence["metrics"])
         assert cpu["evidence_status"] == "insufficient"
+
+
+def test_guided_primary_only_is_one_gap(guided, provider, monkeypatch):
+    from datetime import timedelta
+
+    from nervstack.scanners import cloudwatch
+
+    provider.instance = True
+    create = cloudwatch.create_boto_client
+
+    def build(service, region):
+        client = create(service, region)
+
+        def respond(**request):
+            queries = request["MetricDataQueries"]
+            assert [q["MetricStat"]["Metric"]["MetricName"] for q in queries] == [
+                "CPUUtilization",
+                "NetworkIn",
+                "NetworkOut",
+            ]
+            start = request["StartTime"]
+            hours = (request["EndTime"] - start) // timedelta(hours=1)
+            return {
+                "MetricDataResults": [
+                    {
+                        "Id": queries[0]["Id"],
+                        "StatusCode": "Complete",
+                        "Timestamps": [start + timedelta(hours=i) for i in range(hours)],
+                        "Values": [0] * hours,
+                    }
+                ]
+            }
+
+        client.get_metric_data = respond
+        return client
+
+    monkeypatch.setattr(cloudwatch, "create_boto_client", build)
+    data = guided.post(ANALYZE, json=connect(guided)).json()
+    saved = guided.get(HISTORY + "/" + data["scan_id"]).json()
+    for report in (data, saved):
+        assert report["telemetry_gaps"] == 1
+        (cpu,) = (r for r in report["offenders"] if r["resource_type"] == "ec2_instance")
+        assert cpu["telemetry_quality"]["suitable"]
+        combined = cpu["workload_evidence"]
+        assert combined["insufficient_metrics"] == ["NetworkIn", "NetworkOut"]
+        assert combined["sufficient_count"] == 1 and combined["joint_quiet_hours"] is None
+        assert cpu["workload_pattern"] == "unknown" and cpu["evidence_status"] == "insufficient"
+        assert "2 insufficient signals" in str(report["collection_notes"])
+
+
+def test_cloudwatch_modeled_budget_stops_publication(guided, provider, monkeypatch):
+    from nervstack.scanners import cloudwatch
+
+    provider.instance = True
+    create = cloudwatch.create_boto_client
+
+    def at_limit(service, region):
+        monkeypatch.setattr(aws, "MAX_REQUESTS", aws.modeled_requests())
+        return create(service, region)
+
+    monkeypatch.setattr(cloudwatch, "create_boto_client", at_limit)
+    response = guided.post(ANALYZE, json=connect(guided))
+    assert response.status_code == 422 and "request limit" in response.text
+    assert all(call[1] != "GetMetricData" for call in provider.calls)
+    assert guided.get(HISTORY).json()["scans"] == []

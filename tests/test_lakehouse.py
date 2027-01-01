@@ -67,6 +67,7 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
 
     findings, metrics = asyncio.run(_collect())
     started = utc_now()
+    assert seeded_aws.total_metric_points_published == 17 * 336
     initial_report = ScanReport(
         scan_id="scan-2026-12-16-01",
         regions=lake_settings.aws_regions,
@@ -77,7 +78,11 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
 
     with FinOpsLakehouse(settings=lake_settings) as lake:
         first_counts = lake.ingest_report(initial_report, metrics)  # type: ignore[arg-type]
-        assert first_counts == {"findings": 10, "verdicts": 0, "metrics": 1680}
+        assert first_counts == {
+            "findings": 10,
+            "verdicts": 0,
+            "metrics": seeded_aws.total_metric_points_published,
+        }
 
         # Attach ML verdicts and re-ingest the same scan_id to verify idempotency
         zombie_id = seeded_aws.zombie_instance_ids[0]
@@ -119,7 +124,11 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
             verdicts=verdicts,
         )
         second_counts = lake.ingest_report(enriched_report, metrics)  # type: ignore[arg-type]
-        assert second_counts == {"findings": 10, "verdicts": 2, "metrics": 1680}
+        assert second_counts == {
+            "findings": 10,
+            "verdicts": 2,
+            "metrics": seeded_aws.total_metric_points_published,
+        }
 
         # Confirm service aggregation did not double-count resources
         summary = lake.get_waste_summary_by_service("scan-2026-12-16-01")

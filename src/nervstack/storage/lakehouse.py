@@ -6,6 +6,7 @@ import json
 import os
 import re
 from collections.abc import Iterator, Mapping
+from datetime import timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -28,7 +29,17 @@ from nervstack.paths import (
 )
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.schemas import EvidenceStatus, MetricSeries, ResourceType, ScanReport, utc_now
-from nervstack.telemetry import QUALITY_KEY, assess, recorded_quality, utc
+from nervstack.telemetry import (
+    QUALITY_KEY,
+    WORKLOAD_KEY,
+    Signals,
+    assess_workload,
+    metric_spec,
+    recorded_quality,
+    recorded_workload,
+    signal_map,
+    utc,
+)
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict:
@@ -46,9 +57,14 @@ def _report_metadata(payload: str | None, include: bool, kind, started, days) ->
     except (ValueError, RecursionError):
         metadata = {}
     quality = recorded_quality(metadata.pop(QUALITY_KEY, None), kind, started, days)
-    for private in ("instance_tags", "is_orphaned"):
+    combined = recorded_workload(metadata.pop(WORKLOAD_KEY, None), kind, started, days, quality)
+    for private in ("instance_tags", "is_orphaned", "workload_evidence", "telemetry_quality"):
         metadata.pop(private, None)
-    return {"telemetry_quality": quality, "metadata": metadata if include else None}
+    return {
+        "telemetry_quality": quality,
+        "workload_evidence": combined,
+        "metadata": metadata if include else None,
+    }
 
 
 _SAFE_SCAN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -548,7 +564,7 @@ class FinOpsLakehouse:
 
     @staticmethod
     def _metric_batches(
-        scan_id: str, metrics: Mapping[str, MetricSeries]
+        scan_id: str, metrics: Mapping[str | tuple[str, str], MetricSeries]
     ) -> Iterator[pa.RecordBatch]:
         """Stream one series at a time without materializing a dict per point."""
         for series in metrics.values():
@@ -569,7 +585,7 @@ class FinOpsLakehouse:
     def ingest_report(
         self,
         report: ScanReport,
-        metrics_map: Mapping[str, MetricSeries] | None = None,
+        metrics_map: Mapping[str, Signals] | None = None,
         *,
         policy: NervStackPolicy | None = None,
     ) -> dict[str, int]:
@@ -595,39 +611,74 @@ class FinOpsLakehouse:
         inventory = {f.resource_id: f for f in findings}
         if len(inventory) != len(findings):
             raise PathError("Ambiguous resource IDs. Scan each region separately.")
-        metrics = metrics_map or {}
-        for key, series in metrics.items():
-            _partition(series.metric_name)
+        end = report.started_at.replace(minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=report.lookback_days) if report.lookback_days else None
+        groups = metrics_map or {}
+        metrics: dict[tuple[str, str], MetricSeries] = {}
+        for key, signals in groups.items():
             finding = inventory.get(key)
-            if (
-                not finding
-                or key != series.resource_id
-                or (series.region is not None and finding.region != series.region)
-                or len(series.values) != len(series.timestamps)
-            ):
-                raise ValueError("Missing or inconsistent metric identity or alignment.")
-            # The metrics primary key rejects duplicate instants in the atomic insert.
-            for stamp, value in zip(series.timestamps, series.values, strict=True):
-                instant = utc(stamp)
+            if not finding or finding.cloud_provider != "aws" or signals is None:
+                raise ValueError("Missing or inconsistent metric identity.")
+            for name, series in signal_map(finding.resource_type, signals).items():
+                spec = metric_spec(finding.resource_type, name)
+                if not isinstance(series, MetricSeries):
+                    raise ValueError("Invalid metric series.")
+                _partition(series.metric_name)
                 if (
-                    instant is None
-                    or type(value) not in (int, float)
-                    or not -(2**53) <= value <= 2**53
+                    not spec
+                    or (key, name) in metrics
+                    or series.model_fields_set.difference(MetricSeries.model_fields)
+                    or key != series.resource_id
+                    or series.metric_name != name
+                    or series.unit != spec.unit
+                    or type(series.period_seconds) is not int
+                    or series.period_seconds != spec.period_seconds
+                    or (
+                        series.region != finding.region
+                        and (series.region is not None or not isinstance(signals, MetricSeries))
+                    )
+                    or (
+                        start is not None
+                        and (
+                            utc(series.requested_start) != start
+                            or utc(series.requested_end) != end
+                            or series.region != finding.region
+                            or not {"period_seconds", "unit"} <= series.model_fields_set
+                        )
+                    )
+                    or not isinstance(series.values, list)
+                    or not isinstance(series.timestamps, list)
+                    or len(series.values) != len(series.timestamps)
                 ):
-                    raise ValueError("Unsafe metric point.")
+                    raise ValueError("Missing or inconsistent metric identity or alignment.")
+                metrics[key, name] = series
+                # The metrics primary key rejects duplicate instants in the atomic insert.
+                for stamp, value in zip(series.timestamps, series.values, strict=True):
+                    instant = utc(stamp)
+                    if (
+                        instant is None
+                        or (start is not None and not start <= instant < end)
+                        or type(value) not in (int, float)
+                        or not -(2**53) <= value <= 2**53
+                    ):
+                        raise ValueError("Unsafe metric point.")
 
         def stored_metadata(finding):
             metadata = finding.metadata.copy()
-            if QUALITY_KEY in metadata:
-                # Recheck mutable inputs at publication. Never upgrade a stale assessment.
-                fresh = assess(
+            if QUALITY_KEY in metadata or WORKLOAD_KEY in metadata:
+                # Recompute from actual vectors. Drop stale projections independently.
+                evidence = assess_workload(
                     finding,
-                    metrics.get(finding.resource_id),
+                    groups.get(finding.resource_id),
                     report.started_at,
                     report.lookback_days,
-                ).projection()
-                if metadata.pop(QUALITY_KEY) == fresh:
-                    metadata[QUALITY_KEY] = fresh
+                )
+                primary = evidence.primary.projection()
+                combined = evidence.projection()
+                if metadata.pop(QUALITY_KEY, None) == primary:
+                    metadata[QUALITY_KEY] = primary
+                if metadata.pop(WORKLOAD_KEY, None) == combined and QUALITY_KEY in metadata:
+                    metadata[WORKLOAD_KEY] = combined
             return json.dumps(metadata, default=str, sort_keys=True)
 
         amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in findings}
@@ -1238,21 +1289,30 @@ MSCK REPAIR TABLE {database_name}.findings;
         self,
         resource_id: str,
         scan_id: str | None = None,
+        metric_name: str | None = None,
     ) -> dict[str, Any] | None:
-        """Load stored hourly telemetry points for a single resource from DuckDB."""
+        """Read one registered signal, defaulting to the legacy primary."""
         target_id = self._resolve_target_scan_id(scan_id)
         if not target_id:
             return None
 
+        kind = self._conn.execute(
+            "SELECT resource_type FROM findings WHERE scan_id = ? AND resource_id = ?",
+            [target_id, resource_id],
+        ).fetchone()
+        if not kind or not (spec := metric_spec(kind[0], metric_name)):
+            return None
         rows = self._conn.execute(
             """
             SELECT metric_name, unit, ts, val
             FROM metrics
-            WHERE scan_id = ? AND resource_id = ?
-            ORDER BY ts ASC
+            WHERE scan_id = ? AND resource_id = ? AND metric_name = ?
+            ORDER BY ts ASC LIMIT 2161
             """,
-            [target_id, resource_id],
+            [target_id, resource_id, spec.metric_name],
         ).fetchall()
+        if len(rows) > 2160 or any(r[1] != spec.unit for r in rows):
+            raise PathError("Invalid stored metric series.")
         if not rows:
             return None
 

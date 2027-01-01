@@ -50,7 +50,10 @@ nervstack report --demo --json
 cat bundle/PR_SUMMARY.md
 ```
 
-The default two-region fixture contains 14 days of synthetic metrics.
+The default two-region fixture contains 14 days of synthetic metrics across
+17 series. Compare the two low-CPU instances. Only one has silent network
+interfaces. The database shows reads without connections, and the NAT
+gateway receives bytes even though its primary egress metric is zero.
 Look for **10 findings, $1,260.99 in modeled monthly cost, $0.00 in
 estimated actionable savings and zero Terraform proposals**.
 
@@ -58,7 +61,7 @@ estimated actionable savings and zero Terraform proposals**.
 | --- | ---: | --- |
 | Protected | 3 | A production batch worker and two recovery snapshots |
 | Insufficient evidence | 3 | Detached volumes with unresolved ownership and recovery needs |
-| Observed | 4 | A single workload signal cannot justify a change |
+| Observed | 4 | Workload observations alone cannot justify a change |
 | Eligible for review | 0 | No volume meets the gp3 review criteria |
 
 An empty `bundle/patches.json` list and an empty `bundle/remediation.patch`
@@ -96,7 +99,7 @@ NervStack never installs policies. Start from the
 | --- | --- |
 | STS `GetCallerIdentity` | Required identity check, no explicit IAM grant needed. Failed verification stops the scan. |
 | EC2, RDS, ELBv2 and S3 reads | Inventory and related metadata. Denied reads can leave whole services or regions missing, or an attribute unknown. S3 bucket discovery is account-wide before region filtering. |
-| CloudWatch `GetMetricData` | Required for workload observations. Missing hours or failed collection block classification. |
+| CloudWatch `GetMetricData` | Each required metric adds monitoring queries and may increase AWS charges. Missing hours or failed collection block classification. |
 | Pricing `GetProducts` | Optional for live prices. The model can use cached or fallback rates. |
 | Cost Explorer and Cost Optimization Hub | Optional commitment context. Coverage and recommendation lookups can be unavailable. |
 
@@ -135,13 +138,17 @@ The CLI and FastAPI dashboard share a [scan pipeline](docs/architecture.md).
 1. **Collect.** Bounded workers read selected running EC2 instances, EBS
    volumes and snapshots, unassociated Elastic IPs, RDS instances, NAT
    gateways, ELBv2 load balancers and S3 multipart upload metadata.
-2. **Evaluate.** For EC2 CPU, RDS connections and NAT egress, every closed
-   UTC hour in the selected window must have a valid observation. Seven days
-   require 168 observations. Protection and local policy apply even when a
-   workload looks idle. Structural findings use inventory evidence.
+2. **Evaluate.** Check EC2 CPU and network traffic, RDS connections,
+   CPU and storage IOPS, and four NAT traffic directions. Every required
+   metric needs a valid observation for every closed UTC hour in the
+   selected window. Seven days require 168 observations per metric. Protection
+   and local policy apply even when a workload looks idle. Structural findings use inventory evidence.
    Open a finding or use `nervstack report --json` to inspect
    [telemetry quality](docs/architecture.md#telemetry-quality). A measured zero
-   counts as an observation. Unknown coverage stays unknown.
+   counts as an observation. Unknown coverage stays unknown. Check
+   `workload_evidence` for the combined result. Older reports may have only
+   primary `telemetry_quality`. Scans stop before telemetry collection if
+   the plan exceeds two million hourly points.
 3. **Review.** Inspect reasons, estimates and gaps. DuckDB stores history
    and Parquet holds exported findings and metrics. Managed CLI and guided
    AWS histories are separated by account. Reopening a report never

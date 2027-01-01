@@ -36,7 +36,6 @@ from nervstack.paths import PathError, directory, make_directory, regular_file, 
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.providers import aws as aws_provider
 from nervstack.schemas import (
-    MetricSeries,
     ScanReport,
     TerraformPatch,
     utc_now,
@@ -49,7 +48,7 @@ from nervstack.storage.lakehouse import (
     validate_partitions,
     validate_storage,
 )
-from nervstack.telemetry import QUALITY_KEY, describe
+from nervstack.telemetry import QUALITY_KEY, WORKLOAD_KEY, MetricMap, describe, describe_workload
 
 app = typer.Typer(
     name="nervstack",
@@ -265,7 +264,7 @@ async def _execute_scan(
     profile: str | None = None,
     expected: aws.Identity | None = None,
     managed: bool = False,
-) -> tuple[ScanReport, dict[str, MetricSeries]]:
+) -> tuple[ScanReport, MetricMap]:
     _validate_locations(settings, tf_dir, None)
     if not managed:
         validate_partitions(settings.parquet_dir)
@@ -297,6 +296,16 @@ async def _execute_scan(
         )
         advisory = aws_provider.advisory(scope, settings, classified_findings, verdicts)
         notes = aws.operation_notes()
+        requests = aws.modeled_requests()
+    summaries = [f.metadata[WORKLOAD_KEY] for f in classified_findings]
+    planned = sum(e["required_count"] for e in summaries)
+    incomplete = planned - sum(e["sufficient_count"] for e in summaries)
+    notes.append(
+        f"CloudWatch planned {planned} queries and {planned * settings.lookback_days * 24} "
+        f"hourly points. {incomplete} insufficient signals."
+    )
+    if requests is not None:
+        notes.append(f"The scan made {requests} modeled AWS requests.")
     warnings = inputs.warnings
     for warning in warnings:
         notes.append(
@@ -473,7 +482,8 @@ def scan(
     for finding, verdict in zip(report.findings, report.verdicts, strict=True):
         console.print(
             f"{finding.name or finding.resource_id} [{verdict.evidence_status.value}] "
-            f"{verdict.rationale} {describe(finding.metadata[QUALITY_KEY])}",
+            f"{verdict.rationale} {describe_workload(finding.metadata[WORKLOAD_KEY])} "
+            f"Primary {describe(finding.metadata[QUALITY_KEY])}",
             markup=False,
             highlight=False,
         )
@@ -595,7 +605,8 @@ def report(
     for row in offenders:
         console.print(
             f"{row['name'] or row['resource_id']} [{row['evidence_status']}] {row['rationale']} "
-            f"{describe(row['telemetry_quality'])} (stored)",
+            f"{describe_workload(row['workload_evidence'])} "
+            f"Primary {describe(row['telemetry_quality'])} (stored)",
             markup=False,
             highlight=False,
         )

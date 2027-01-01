@@ -22,6 +22,7 @@ from nervstack.schemas import (
     WorkloadPattern,
     utc_now,
 )
+from tests.test_evidence import with_secondaries
 
 
 def _build_series(
@@ -85,19 +86,23 @@ def test_detector_end_to_end_moto_separates_zombies_from_sunday_batch() -> None:
     # Low CPU alone cannot authorize termination
     for zombie_id in seeded.zombie_instance_ids:  # type: ignore[attr-defined]
         z_verdict = verdicts[zombie_id]
-        assert z_verdict.workload_pattern == WorkloadPattern.ZOMBIE
+        if zombie_id == seeded.zombie_instance_ids[0]:
+            assert z_verdict.workload_pattern == WorkloadPattern.ZOMBIE
+        else:
+            assert z_verdict.workload_pattern == WorkloadPattern.HEALTHY
+            assert "NetworkIn" in z_verdict.rationale
         assert z_verdict.recommended_action == ActionType.NO_ACTION
 
     total_savings = round(sum(f.estimated_monthly_savings_usd for f in updated), 2)
     assert total_savings == 0.0
 
 
-def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
-    """Verify rightsizing, healthy traffic, adaptive seasonal horizons, and missing metrics."""
+def test_detector_active_and_short_series_fallbacks() -> None:
+    """Verify low CPU cannot establish capacity, and young or missing metrics defer."""
     detector = WorkloadDetector()
     rng = np.random.default_rng(7)
 
-    # 1. Over-provisioned EC2: steady ~12% CPU (p95 < 25%) is observational
+    # 1. Low CPU EC2: steady ~12% CPU (p95 < 25%) is observational
     overprov_finding = ResourceFinding(
         resource_id="i-overprov-01",
         resource_type=ResourceType.EC2_INSTANCE,
@@ -144,16 +149,17 @@ def test_detector_overprovisioned_healthy_and_short_series_fallbacks() -> None:
     updated, verdicts = detector.analyze_findings(
         [overprov_finding, healthy_finding, young_finding, missing_finding],
         {
-            "i-overprov-01": overprov_series,
-            "i-healthy-01": healthy_series,
-            "i-young-01": young_series,
+            "i-overprov-01": with_secondaries(overprov_finding, overprov_series),
+            "i-healthy-01": with_secondaries(healthy_finding, healthy_series),
+            "i-young-01": with_secondaries(young_finding, young_series),
         },
     )
 
     by_id_verdict = {v.resource_id: v for v in verdicts}
     by_id_finding = {f.resource_id: f for f in updated}
 
-    assert by_id_verdict["i-overprov-01"].workload_pattern == WorkloadPattern.OVER_PROVISIONED
+    assert by_id_verdict["i-overprov-01"].workload_pattern == WorkloadPattern.HEALTHY
+    assert "capacity requirements remain unknown" in by_id_verdict["i-overprov-01"].rationale
     assert by_id_verdict["i-overprov-01"].recommended_action == ActionType.NO_ACTION
     assert by_id_finding["i-overprov-01"].estimated_monthly_savings_usd == 0.0
 
