@@ -20,6 +20,51 @@ during inventory and telemetry collection. Pricing uses fallback rates and
 commitment advice uses a synthetic example. The same analysis and storage
 code runs in both modes. Keep data directories separate.
 
+## Provider collection boundary
+
+Both entry points use the same read-only `Provider` protocol in
+`providers/base.py`. The collector checks the required capabilities, asks
+for inventory and then telemetry, and verifies the operation scope and
+resource associations. Capabilities describe supported reads. Authorization
+and completeness are checked separately. The production path selects only
+`providers/aws.py`. There is no plugin loader.
+
+`providers/contracts.py` defines the internal version `"1"` inventory and
+telemetry envelopes. Each requires an exact version. Unknown fields and
+unsupported versions fail validation. Incompatible changes require a new
+version and an explicit reader. The version does not apply to public reports.
+
+- A resource locator includes provider, administrative authority, optional
+  namespace, synthetic flag, kind, location and case-preserved native ID.
+  Canonical JSON keeps these fields separate. A null location means global.
+  Names, costs, tags and timestamps are observations. Native IDs may be reused
+  after deletion, so a locator cannot prove continuity across scans.
+- AWS uses the verified commercial account for this operation or a distinct
+  synthetic `demo` scope. A bucket has global identity and a separately
+  observed region, which can be unknown. Other inventory is regional.
+- Inventory carries discovery time, source, modeled cost when available,
+  tags and provider attributes. Telemetry identifies the resource, metric,
+  unit, interval and source. Timestamps are aware and normalized to UTC.
+  Requested windows include the start and exclude the end. Missing samples
+  stay absent. Partial observations retain their limitations.
+- Each result distinguishes complete, known empty, partial, failed and
+  unsupported collection. Failed inventory and unsupported required reads
+  stop analysis. Unavailable CloudWatch data produces gaps. Regional warnings
+  and operation notes remain visible through the existing report fields.
+
+The AWS adapter shares bounded workers and pricing across the existing
+scanners. It rejects duplicate native IDs before CloudWatch queries and
+checks the full identity, metric, unit, period and window before handing
+`ResourceFinding` and `MetricSeries` to the AWS analysis path. The contracts
+can carry distinct metrics per resource. The current detector accepts one
+specified signal per supported kind. Pricing, commitment advice, classification
+rules and Terraform proposals remain AWS-specific. Workers shut down before
+the advisory reads and before leaving the authorized context.
+
+DuckDB, Parquet, proposals and dashboard joins still use native IDs within
+a scan. Structured identities are transient. Ambiguous batches fail closed
+without rewriting history or upgrading historical evidence.
+
 ## Read-only AWS execution
 
 The [runtime](../src/nervstack/aws_runtime.py) owns the immutable

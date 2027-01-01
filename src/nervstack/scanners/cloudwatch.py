@@ -62,6 +62,11 @@ _METRIC_SPECS: dict[ResourceType, MetricSpec] = {
 }
 
 
+def metric_spec(kind: ResourceType) -> MetricSpec | None:
+    """Return the single supported CloudWatch signal for an inventory kind."""
+    return _METRIC_SPECS.get(kind)
+
+
 def _chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
     """Yield fixed-size slices of a sequence."""
     for start in range(0, len(items), size):

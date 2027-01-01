@@ -21,6 +21,7 @@ from nervstack.api import server
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
 from nervstack.ml.detector import WorkloadDetector
+from nervstack.providers import aws as aws_provider
 from nervstack.schemas import ResourceFinding, ScanReport, TerraformPatch
 from nervstack.storage.lakehouse import FinOpsLakehouse
 
@@ -377,10 +378,16 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         assert other.post(PREVIEW, json=body).status_code == 404
 
 
-def test_api_demo_defaults(client: TestClient) -> None:
+def test_api_demo_defaults(client: TestClient, monkeypatch) -> None:
+    handoff = Mock(wraps=aws_provider.for_analysis)
+    monkeypatch.setattr(aws_provider, "for_analysis", handoff)
     original = (SAMPLE_INFRA / "main.tf").read_bytes()
     response = client.post(SCANS, json={})
     assert response.status_code == 200 and response.json()["account_mode"] == "demo"
+    handoff.assert_called_once()
+    inventory, telemetry, scope, *_ = handoff.call_args.args
+    assert inventory.scope == telemetry.scope == scope == aws_provider.DEMO
+    assert len(inventory.items) == 10 and len(telemetry.items) == 5
     data = response.json()
     scan_id = data["scan_id"]
     assert data["total_monthly_spend_usd"] == 1260.99

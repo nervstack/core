@@ -66,6 +66,7 @@ class RDSScanner(BaseScanner):
                     estimated_monthly_savings_usd=0.0,
                     tags=tags,
                     metadata={
+                        **({"arn": db["DBInstanceArn"]} if db.get("DBInstanceArn") else {}),
                         "engine": engine,
                         "engine_version": db.get("EngineVersion"),
                         "allocated_storage_gb": allocated_gb,

@@ -9,7 +9,7 @@ from typing import Any
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
-from nervstack.aws_runtime import ScanWarning
+from nervstack.aws_runtime import ProviderError, ScanWarning
 from nervstack.paths import PathError
 from nervstack.scanners.base import (
     BaseScanner,
@@ -95,6 +95,7 @@ class EC2EBSScanner(BaseScanner):
         try:
             for finding in records:
                 if finding.resource_id in findings:
+                    findings[finding.resource_id].metadata["identity_conflict"] = True
                     raise ValueError("Ambiguous inventory identity.")
                 findings[finding.resource_id] = finding
             complete = True
@@ -360,7 +361,9 @@ class EC2EBSScanner(BaseScanner):
                 and addr.get("PublicIp")
                 and not any(key in addr for key in association_fields)
             )
-            alloc_id: str = addr.get("AllocationId") or addr.get("PublicIp", "unknown-eip")
+            alloc_id = addr.get("AllocationId") or addr.get("PublicIp")
+            if not alloc_id:
+                raise ProviderError("Cannot verify an Elastic IP identifier.")
             tags = extract_tags(addr.get("Tags"))
             monthly_cost = self.pricing.estimate_monthly_cost(
                 ResourceType.ELASTIC_IP,

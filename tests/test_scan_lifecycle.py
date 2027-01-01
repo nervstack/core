@@ -19,6 +19,7 @@ from nervstack.aws_runtime import (
 )
 from nervstack.config import Settings
 from nervstack.demo import SAMPLE_INFRA, seed_moto
+from nervstack.providers import aws as aws_provider
 from nervstack.scanners import ec2_ebs, network_s3
 from nervstack.scanners.base import AsyncScanRunner
 from nervstack.schemas import ResourceFinding, ResourceType
@@ -70,9 +71,9 @@ async def test_demo_joins_siblings_before_restoring_aws(
     async def run(self, fn, *args):
         if fn is worker:
             return await original_run(self, fn)
-        if fn.__func__ is cli.NetworkS3Scanner._fetch_s3_multipart_waste:
+        if fn.__func__ is aws_provider.NetworkS3Scanner._fetch_s3_multipart_waste:
             return await fail_or_wait("network")
-        if fn.__func__ is cli.NetworkS3Scanner._fetch_nat_gateways:
+        if fn.__func__ is aws_provider.NetworkS3Scanner._fetch_nat_gateways:
             return await fail_or_wait("regional")
         siblings.append(asyncio.current_task())
         pending.set()
@@ -90,8 +91,8 @@ async def test_demo_joins_siblings_before_restoring_aws(
         original_shutdown(self)
 
     monkeypatch.setattr(AsyncScanRunner, "shutdown", shutdown)
-    monkeypatch.setattr(cli.EC2EBSScanner, "scan_all_regions", inventory)
-    monkeypatch.setattr(cli.RDSScanner, "scan_all_regions", run_worker)
+    monkeypatch.setattr(aws_provider.EC2EBSScanner, "scan_all_regions", inventory)
+    monkeypatch.setattr(aws_provider.RDSScanner, "scan_all_regions", run_worker)
     monkeypatch.setattr(AsyncScanRunner, "run_blocking", run)
     scan = asyncio.create_task(cli._execute_scan(settings, SAMPLE_INFRA))
     cleanup = asyncio.create_task(cleaning.wait())
@@ -148,7 +149,7 @@ async def test_concurrent_ec2_failure_cannot_hide_policy_denial(
 ) -> None:
     """The first ordinary regional error would otherwise become a warning."""
     monkeypatch.setattr(ec2_ebs, "create_boto_client", Mock())
-    scanner = cli.EC2EBSScanner(settings=Settings(demo_mode=True))
+    scanner = aws_provider.EC2EBSScanner(settings=Settings(demo_mode=True))
 
     async def fetch(fn, *args):
         if fn == scanner._fetch_running_instances:
@@ -170,7 +171,7 @@ async def test_concurrent_ec2_failure_cannot_hide_policy_denial(
 async def test_cloudwatch_joins_other_regions_on_failure(
     failure, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fetcher = cli.CloudWatchMetricsFetcher(settings=Settings(demo_mode=True))
+    fetcher = aws_provider.CloudWatchMetricsFetcher(settings=Settings(demo_mode=True))
     findings = [
         ResourceFinding(
             resource_id=f"i-{region}",

@@ -74,7 +74,10 @@ Billing reconciliation and outcome verification remain future work.
 Unconstrained installs can resolve differently. Linux release constraints pin
 versions by interpreter, without artifact hashes or a pinned container base
 digest. Other platforms and Docker runtime behavior require separate checks.
-The database keys resources by scan and ID. Duplicate IDs fail closed.
+AWS is the only production provider. Internal collection contracts do not
+enable Kubernetes or multi-cloud scans. Structured identity is not stored
+in historical reports. The database keys resources by scan and native ID.
+Duplicate IDs fail closed.
 Scan regions separately when names collide. Telemetry and database indexes
 still consume memory proportional to the window and number of resources.
 A local Python build covers only the tested environment. See the

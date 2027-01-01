@@ -29,6 +29,7 @@ from nervstack import cli
 from nervstack.api import server
 from nervstack.config import Settings, application_dir, get_settings
 from nervstack.paths import PathError
+from nervstack.providers import aws as aws_provider
 from nervstack.scanners.base import paginate_sync
 from nervstack.schemas import ScanReport
 from nervstack.storage.lakehouse import FinOpsLakehouse, managed_storage
@@ -149,7 +150,9 @@ def connect(client, profile="local-review"):
     return {"ticket": data["ticket"], "confirm": True, "regions": ["eu-west-1"], "lookback_days": 9}
 
 
-def test_explicit_authorization_and_one_submission(guided, provider):
+def test_explicit_authorization_and_one_submission(guided, provider, monkeypatch):
+    handoff = Mock(wraps=aws_provider.for_analysis)
+    monkeypatch.setattr(aws_provider, "for_analysis", handoff)
     assert guided.get("/api/session").json()["profiles"] == ["another", "local-review"]
     assert guided.get(HISTORY).status_code == 403
     for path in (CONNECT, ANALYZE, HISTORY):
@@ -185,6 +188,12 @@ def test_explicit_authorization_and_one_submission(guided, provider):
     response = guided.post(ANALYZE, json=body)
     assert response.status_code == 200, response.text
     data = response.json()
+    handoff.assert_called_once()
+    inventory, telemetry, scope, *_ = handoff.call_args.args
+    assert inventory.scope == telemetry.scope == scope
+    assert scope.authority == A and not scope.synthetic
+    assert all(item.identity.scope == scope for item in inventory.items)
+    assert sum(op == "GetCallerIdentity" for _, op, _ in provider.calls) == 2
     assert data["account"] == A and data["regions"] == ["eu-west-1"] and data["lookback_days"] == 9
     assert data["provider_evidence_refreshed"] and not data["historical"]
     assert data["inventory_complete"] and data["telemetry_gaps"] == 0

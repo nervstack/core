@@ -16,6 +16,7 @@ from nervstack.demo import SAMPLE_INFRA, seed_moto
 from nervstack.iac import terraform_patcher as patcher
 from nervstack.paths import PathError, atomic_file, read_text, writable
 from nervstack.policy import NervStackPolicy
+from nervstack.providers import aws as aws_provider
 from nervstack.scanners.base import AsyncScanRunner, PricingCatalog
 from nervstack.schemas import MetricSeries, ResourceFinding, ResourceType, ScanReport, utc_now
 from nervstack.storage import lakehouse
@@ -382,7 +383,11 @@ def test_scan_id_uniqueness_with_a_frozen_clock(
 ) -> None:
     monkeypatch.setattr(cli, "utc_now", Mock(return_value=utc_now()))
     monkeypatch.setattr(seed_moto, "_seed_aws_resources", Mock())
-    for scanner in (cli.EC2EBSScanner, cli.NetworkS3Scanner, cli.RDSScanner):
+    for scanner in (
+        aws_provider.EC2EBSScanner,
+        aws_provider.NetworkS3Scanner,
+        aws_provider.RDSScanner,
+    ):
         monkeypatch.setattr(scanner, "scan_all_regions", AsyncMock(return_value=[]))
     settings = Settings(demo_mode=True, data_dir=tmp_path)
     first = cli._run_cli_scan(settings, None, None)

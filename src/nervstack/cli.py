@@ -11,7 +11,6 @@ import socket
 import sys
 import webbrowser
 from collections.abc import Iterable
-from contextlib import AbstractContextManager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -35,20 +34,9 @@ from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPrevi
 from nervstack.ml.detector import WorkloadDetector
 from nervstack.paths import PathError, directory, make_directory, regular_file, separate, writable
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
-from nervstack.scanners.base import (
-    AsyncScanRunner,
-    PricingCatalog,
-    gather_scoped,
-)
-from nervstack.scanners.cloudwatch import CloudWatchMetricsFetcher, telemetry_issue
-from nervstack.scanners.commitments import CommitmentAdvisor
-from nervstack.scanners.ec2_ebs import EC2EBSScanner
-from nervstack.scanners.network_s3 import NetworkS3Scanner
-from nervstack.scanners.rds import RDSScanner
+from nervstack.providers import aws as aws_provider
 from nervstack.schemas import (
     MetricSeries,
-    ResourceFinding,
-    ResourceType,
     ScanReport,
     TerraformPatch,
     utc_now,
@@ -286,85 +274,34 @@ async def _execute_scan(
     started_at = utc_now()
     scan_id = f"scan-{started_at.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(16)}"
 
-    aws.validate_regions(settings.aws_regions)
-    scope: AbstractContextManager[object]
     base = settings
-    account = "demo"
-    if settings.demo_mode:
-        from nervstack.demo.seed_moto import synthetic_aws
-
-        scope = synthetic_aws(end_time=started_at)
-    else:
-        scope = aws.live_access(profile, settings.aws_regions[0], expected)
-
-    with scope as identity:
+    with aws_provider.access(settings, started_at, profile, expected) as scope:
+        account = scope.authority
         if managed:
-            if not settings.demo_mode:
-                if not isinstance(identity, aws.Identity):
-                    raise aws.ProviderError("AWS identity unavailable. Reconnect before scanning.")
-                account = identity.account
             settings = managed_storage(base, account)
             validate_partitions(settings.parquet_dir)
             if settings.duckdb_path.exists():
                 with FinOpsLakehouse(settings, read_only=True):
                     pass
-        pricing = PricingCatalog(
-            cache_path=settings.data_dir / "pricing_cache.json",
-            enable_live_api=not settings.demo_mode,
-            use_disk_cache=not settings.demo_mode,
-        )
-        runner = AsyncScanRunner(settings.max_concurrency, settings.max_worker_threads)
-        try:
-            ec2, rds, net = await gather_scoped(
-                EC2EBSScanner(runner=runner, settings=settings, pricing=pricing).scan_all_regions(),
-                RDSScanner(runner=runner, settings=settings, pricing=pricing).scan_all_regions(),
-                NetworkS3Scanner(
-                    runner=runner, settings=settings, pricing=pricing
-                ).scan_all_regions(),
-            )
-            raw_findings: list[ResourceFinding] = [*ec2, *rds, *net]
-            if len({f.resource_id for f in raw_findings}) != len(raw_findings):
-                raise aws.ProviderError(
-                    "Conflicting resource identifiers. Analyze one region at a time to avoid "
-                    "combining unrelated evidence."
-                )
-            metrics = await CloudWatchMetricsFetcher(
-                runner=runner, settings=settings
-            ).fetch_for_findings(
-                raw_findings,
-                lookback_days=settings.lookback_days,
-                end_time=started_at,
-            )
-        finally:
-            runner.shutdown()
-
+        inputs = await aws_provider.collect_for_analysis(scope, settings, started_at)
+        metrics = inputs.metrics
         classified_findings, verdicts = WorkloadDetector().analyze_findings(
-            raw_findings, metrics, observation_time=started_at, lookback_days=settings.lookback_days
+            inputs.findings,
+            metrics,
+            observation_time=started_at,
+            lookback_days=settings.lookback_days,
         )
         classified_findings, verdicts, policy_notes = enforce_policy_guardrails(
             classified_findings, verdicts, policy
         )
-        sp_info = CommitmentAdvisor().analyze(
-            classified_findings,
-            verdicts,
-            demo_mode=settings.demo_mode,
-            primary_region=settings.aws_regions[0],
-        )
+        advisory = aws_provider.advisory(scope, settings, classified_findings, verdicts)
         notes = aws.operation_notes()
-    partial = bool(runner.warnings) or any(
-        f.metadata.get("inventory_complete") is False
-        or f.metadata.get("enumeration_complete") is False
-        for f in classified_findings
-    )
-    gaps = sum(
-        telemetry_issue(f, metrics.get(f.resource_id), started_at, settings.lookback_days)
-        is not None
-        for f in classified_findings
-        if f.resource_type
-        in {ResourceType.EC2_INSTANCE, ResourceType.RDS_INSTANCE, ResourceType.NAT_GATEWAY}
-    )
-    for warning in runner.warnings:
-        notes.append(f"Incomplete inventory in {warning.scope}. Check IAM, network and throttling.")
+    warnings = inputs.warnings
+    for warning in warnings:
+        notes.append(
+            f"Incomplete inventory in {warning['scope']}. Check IAM, network and throttling."
+        )
+    gaps = inputs.gaps
     if gaps:
         notes.append(
             f"{gaps} resources have telemetry gaps. Check CloudWatch access and resource age."
@@ -374,12 +311,9 @@ async def _execute_scan(
         if engine
         else []
     )
-    warnings = [{"scope": w.scope, "code": w.code, "message": w.message} for w in runner.warnings]
     for note in policy_notes:
         warnings.append({"scope": "policy_guardrail", "code": "BLOCKED_BY_POLICY", "message": note})
-    warnings.append(
-        {"scope": "savings_plans", "code": "SP_FUSION", "message": str(sp_info["advisory"])}
-    )
+    warnings.append({"scope": "savings_plans", "code": "SP_FUSION", "message": advisory})
 
     report = ScanReport(
         scan_id=scan_id,
@@ -392,7 +326,7 @@ async def _execute_scan(
         patches=patches,
         warnings=warnings,
         lookback_days=settings.lookback_days,
-        inventory_complete=not partial,
+        inventory_complete=inputs.inventory_complete,
         telemetry_gaps=gaps,
         collection_notes=notes,
     )
