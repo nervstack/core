@@ -320,6 +320,10 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         assert detail["patches"] == [] and len(detail["offenders"]) == 1
         rows = client.get(f"{SCANS}/{scan_id}").json()["offenders"]
         assert rows == data["offenders"]
+        assert data["telemetry_gaps"] == 0
+        quality = [r["telemetry_quality"] for r in rows]
+        assert sum(q["suitable"] and q["valid"] == 336 for q in quality) == 5
+        assert sum(q["state"] == "not_applicable" for q in quality) == 5
         assert data["total_monthly_spend_usd"] == 1260.99
         trend = client.get(SCANS).json()["scans"][0]
         assert trend["protected_count"] == 3 and trend["insufficient_count"] == 3
@@ -605,6 +609,17 @@ def test_dashboard_browser(cached_volume, token):
         page.fill("#query", "APP-DATA")
         page.press("#rows button", "Enter")
         assert "Eligible for review" in page.inner_text("dialog")
+        assert "Telemetry not applicable" in page.inner_text("dialog")
+        for state, valid, text in (
+            ("partial", 167, "167 of 168"),
+            ("unavailable", None, "Coverage unknown"),
+        ):
+            page.evaluate(
+                """q => investigate({...current.offenders[0], telemetry_quality:q})""",
+                dict(state=state, valid=valid, expected=168, reason="<b>literal</b>"),
+            )
+            assert text in page.inner_text("dialog")
+            assert "<b>literal</b>" in page.inner_text("dialog")
         page.keyboard.press("Escape")
         assert page.locator("#rows button").evaluate("el => el === document.activeElement")
         page.click("#home")
@@ -811,6 +826,12 @@ def test_stored_reports_read_only(stored_reports, token, monkeypatch):
     # The original CLI format predates scan-level completeness metadata.
     with duckdb.connect(str(db)) as conn:
         conn.execute("DROP TABLE scan_context")
+        # The current detector writes resource summaries even for structural kinds.
+        # Reproduce a legacy database without that field, retaining private attributes.
+        conn.execute("""
+            UPDATE findings SET metadata_json =
+                json_merge_patch(metadata_json, '{"_telemetry_quality":null}')
+        """)
     before = db.read_bytes(), db.stat().st_mtime_ns
     unexpected = Mock(side_effect=AssertionError("Stored report performed work"))
     monkeypatch.setattr(FinOpsLakehouse, "initialize_schema", unexpected)
@@ -846,6 +867,7 @@ def test_stored_reports_read_only(stored_reports, token, monkeypatch):
         assert data["inventory_complete"] is data["lookback_days"] is None
         assert "warnings" not in data and "fixture-only" not in response.text
         assert data["finding_count"] == len(data["offenders"]) == 3
+        assert all(r["telemetry_quality"]["state"] == "unverified" for r in data["offenders"])
         assert data["total_monthly_spend_usd"] == 5
         assert data["evidence_counts"] == {
             "protected": 1,
@@ -911,6 +933,7 @@ def test_stored_report_aggregates_and_isolation(stored_reports, token):
         large = client.get(LIVE + "/scans/large").json()
         assert len(large["offenders"]) == 50 and large["finding_count"] == 56
         assert all(r["evidence_status"] == "insufficient" for r in large["offenders"])
+        assert all(r["telemetry_quality"]["state"] == "not_applicable" for r in large["offenders"])
         assert large["evidence_counts"]["insufficient"] == 55
         assert large["evidence_counts"]["protected"] == 1
         assert large["inventory_complete"] is False

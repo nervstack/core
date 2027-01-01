@@ -661,6 +661,16 @@ function showDrawer(title, ...content) {
   drawer.scrollTop = 0;
 }
 
+function telemetrySummary(row) {
+  const q = row.telemetry_quality;
+  if (!q || q.state === "unverified") return "Telemetry unverified · Coverage unknown";
+  if (q.state === "not_applicable") return "Telemetry not applicable";
+  const coverage = Number.isInteger(q.valid) && Number.isInteger(q.expected)
+    ? q.valid + " of " + q.expected + " valid hours" : "Coverage unknown";
+  const reason = q.suitable ? "" : " · " + q.reason.replaceAll("_", " ");
+  return "Telemetry " + q.state + " · " + coverage + reason;
+}
+
 function investigate(row) {
   const context = element("div", "", "explanation");
   context.append(element("h3", statuses[statusOf(row)][0]), element("p", statuses[statusOf(row)][1]));
@@ -668,6 +678,7 @@ function investigate(row) {
     facts([["Resource type", typeOf(row)[0]], ["Region", row.region], ["State", row.state],
       ["Tier", row.instance_type_or_tier], ["Workload pattern", pattern(row)], ["Evidence status", badge(row)],
       ["Modeled cost / mo", usd(row.monthly_cost_usd)], ["Actionable savings / mo", usd(row.estimated_monthly_savings_usd)]]),
+    element("p", telemetrySummary(row)),
     element("h3", "Evidence rationale"), element("p", row.rationale || "No rationale supplied."), context,
     element("h3", live ? "Recorded recommendation" : "Recommendation"), element("p", action(row)));
   if (live) {
@@ -803,7 +814,7 @@ function historicalDetails(id) {
         const item = element("article");
         item.append(element("h3", nameOf(row)), row.name && row.name !== row.resource_id ? element("code", row.resource_id) : "",
           element("p", [typeOf(row)[0], row.region, pattern(row), usd(row.monthly_cost_usd) + "/mo"].join(" · ")),
-          badge(row), element("p", row.rationale));
+          badge(row), element("p", telemetrySummary(row)), element("p", row.rationale));
         content.append(item);
       }
       announce("");

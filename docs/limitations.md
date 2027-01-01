@@ -9,6 +9,12 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   classification. Even complete CPU, connection or egress data cannot prove
   removal eligibility, spare capacity, a stop window or S3 traffic. The
   legacy `zombie` label describes low activity on one signal.
+  Reports show quality at collection time. Missing or inconsistent summaries
+  remain unverified even if stored points appear complete. Reports bound
+  finding metadata parsing to 1,048,576 characters. Local records are
+  operator-controlled and unauthenticated. Never use historical quality to
+  authorize a proposal. Retained points can include rejected finite readings
+  and only one value per timestamp. Consult the reason before interpreting them.
 - **Recovery.** All EBS snapshots are protected. Age and an available source
   volume cannot establish retention expiry, backup ownership, AMI references,
   recovery requirements or cross-account dependencies. Snapshot cost uses

@@ -28,6 +28,28 @@ from nervstack.paths import (
 )
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.schemas import EvidenceStatus, MetricSeries, ResourceType, ScanReport, utc_now
+from nervstack.telemetry import QUALITY_KEY, assess, recorded_quality, utc
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Ambiguous stored metadata.")
+    return result
+
+
+def _report_metadata(payload: str | None, include: bool, kind, started, days) -> dict:
+    try:
+        metadata = json.loads(payload, object_pairs_hook=_unique_keys) if payload else {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+    except (ValueError, RecursionError):
+        metadata = {}
+    quality = recorded_quality(metadata.pop(QUALITY_KEY, None), kind, started, days)
+    for private in ("instance_tags", "is_orphaned"):
+        metadata.pop(private, None)
+    return {"telemetry_quality": quality, "metadata": metadata if include else None}
+
 
 _SAFE_SCAN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _DB_CONFIG: dict[str, Any] = {"enable_external_access": False, "temp_directory": "", "threads": 1}
@@ -584,6 +606,30 @@ class FinOpsLakehouse:
                 or len(series.values) != len(series.timestamps)
             ):
                 raise ValueError("Missing or inconsistent metric identity or alignment.")
+            # The metrics primary key rejects duplicate instants in the atomic insert.
+            for stamp, value in zip(series.timestamps, series.values, strict=True):
+                instant = utc(stamp)
+                if (
+                    instant is None
+                    or type(value) not in (int, float)
+                    or not -(2**53) <= value <= 2**53
+                ):
+                    raise ValueError("Unsafe metric point.")
+
+        def stored_metadata(finding):
+            metadata = finding.metadata.copy()
+            if QUALITY_KEY in metadata:
+                # Recheck mutable inputs at publication. Never upgrade a stale assessment.
+                fresh = assess(
+                    finding,
+                    metrics.get(finding.resource_id),
+                    report.started_at,
+                    report.lookback_days,
+                ).projection()
+                if metadata.pop(QUALITY_KEY) == fresh:
+                    metadata[QUALITY_KEY] = fresh
+            return json.dumps(metadata, default=str, sort_keys=True)
+
         amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in findings}
         scans_table = pa.Table.from_pylist(
             [
@@ -614,7 +660,7 @@ class FinOpsLakehouse:
                 "monthly_cost_usd": f.monthly_cost_usd,
                 "estimated_monthly_savings_usd": f.estimated_monthly_savings_usd,
                 "tags_json": json.dumps(f.tags, sort_keys=True),
-                "metadata_json": json.dumps(f.metadata, default=str, sort_keys=True),
+                "metadata_json": stored_metadata(f),
                 "discovered_at": f.discovered_at,
             }
             for f in findings
@@ -861,6 +907,13 @@ class FinOpsLakehouse:
         if not target_id:
             return []
 
+        context = (
+            self._conn.execute(
+                "SELECT lookback_days FROM scan_context WHERE scan_id = ?", [target_id]
+            ).fetchone()
+            if self._has_context()
+            else None
+        )
         rows = self._conn.execute(
             """
             SELECT
@@ -874,13 +927,14 @@ class FinOpsLakehouse:
                 f.estimated_monthly_savings_usd,
                 COALESCE(f.workload_pattern, 'unknown'),
                 f.recommended_action, COALESCE(f.confidence_score, 0.0),
-                f.evidence_status, f.rationale, f.state, IF(?, NULL, f.metadata_json)
-            FROM reviewed_findings f
+                f.evidence_status, f.rationale, f.state,
+                IF(length(f.metadata_json) <= 1048576, f.metadata_json, NULL), s.started_at
+            FROM reviewed_findings f JOIN scans s USING (scan_id)
             WHERE f.scan_id = ?
             ORDER BY f.estimated_monthly_savings_usd DESC, f.monthly_cost_usd DESC, f.resource_id
             LIMIT ?
             """,
-            [not self._include_metadata, target_id, limit],
+            [target_id, limit],
         ).fetchall()
 
         return [
@@ -899,13 +953,13 @@ class FinOpsLakehouse:
                 "evidence_status": str(row[11]),
                 "rationale": str(row[12]),
                 "state": str(row[13]),
-                "metadata": None
-                if row[14] is None
-                else {
-                    key: value
-                    for key, value in json.loads(row[14]).items()
-                    if key not in {"instance_tags", "is_orphaned"}
-                },
+                **_report_metadata(
+                    row[14],
+                    self._include_metadata,
+                    row[2],
+                    row[15],
+                    context[0] if context else None,
+                ),
             }
             for row in rows
         ]
@@ -956,8 +1010,12 @@ class FinOpsLakehouse:
                 COUNT(*) FILTER (WHERE f.evidence_status = 'protected'),
                 COUNT(*) FILTER (WHERE f.evidence_status = 'insufficient'),
                 regions_json, completed_at,
-                BOOL_OR(json_extract(metadata_json, '$.inventory_complete') = 'false'::JSON
-                     OR json_extract(metadata_json, '$.enumeration_complete') = 'false'::JSON)
+                BOOL_OR(CASE
+                    WHEN metadata_json IS NULL THEN FALSE
+                    WHEN length(metadata_json) > 1048576 OR NOT json_valid(metadata_json) THEN TRUE
+                    ELSE json_extract(metadata_json, '$.inventory_complete') = 'false'::JSON
+                      OR json_extract(metadata_json, '$.enumeration_complete') = 'false'::JSON
+                END)
             FROM (
                 SELECT * FROM scans WHERE (? IS NULL OR account_mode = ?)
                     AND (? IS NULL OR scan_id = ?)

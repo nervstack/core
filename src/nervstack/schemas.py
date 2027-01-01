@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Field,
     computed_field,
+    field_validator,
     model_validator,
 )
 
@@ -119,20 +120,50 @@ class ResourceFinding(StrictSchema):
         return self
 
 
+def _observation_time(value: datetime) -> datetime:
+    return value if value.utcoffset() is None else value.astimezone(UTC)
+
+
+ObservationTime = Annotated[datetime, AfterValidator(_observation_time)]
+
+
 class MetricSeries(StrictSchema):
     """Aligned CloudWatch time-series metric vector for a single resource."""
 
     resource_id: str = Field(min_length=1)
     metric_name: str = Field(min_length=1)
     unit: str = "Percent"
-    period_seconds: int = Field(default=3600, ge=60)
+    period_seconds: int = Field(default=3600, ge=60, strict=True)
     region: str | None = None
-    requested_start: UTCDatetime | None = None
-    requested_end: UTCDatetime | None = None
-    collection_complete: bool = False
+    requested_start: ObservationTime | None = None
+    requested_end: ObservationTime | None = None
+    collection_complete: bool = Field(default=False, strict=True)
     collection_issue: str | None = None
-    timestamps: list[UTCDatetime] = Field(default_factory=list)
+    timestamps: list[ObservationTime] = Field(default_factory=list)
     values: list[float] = Field(default_factory=list)
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def numeric_samples(cls, values):
+        if not isinstance(values, (list, tuple)) or any(
+            type(v) not in (float, int) or (type(v) is int and abs(v) > 2**53) for v in values
+        ):
+            raise ValueError("Expected numeric samples without lossy integer conversion.")
+        return values
+
+    @field_validator("timestamps", "requested_start", "requested_end", mode="before")
+    @classmethod
+    def explicit_times(cls, value):
+        # Legacy naive times stay naive and cannot pass the evidence gate.
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        if any(
+            t is not None
+            and not isinstance(t, datetime)
+            and (not isinstance(t, str) or "T" not in t)
+            for t in items
+        ):
+            raise ValueError("Expected explicit observation times.")
+        return value
 
     @model_validator(mode="after")
     def _validate_alignment(self) -> MetricSeries:

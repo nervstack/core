@@ -61,6 +61,14 @@ and review these settings.
   verdicts without evidence status as unverified and suppresses actions,
   savings and proposals. New writes add the optional `scan_context` table.
   Historical windows and completeness remain unknown when absent.
+  Ranked CLI JSON and API findings include `telemetry_quality` with the
+  [state and counts](architecture.md#telemetry-quality) recorded at scan time.
+  DuckDB and Parquet use the reserved `_telemetry_quality` key in finding
+  metadata. Its version 1 summary is rechecked against the scan window on
+  read. The raw key is excluded from report metadata. `collection_complete`
+  describes query completion. Legacy series still mark sparse responses
+  incomplete. New metric inputs must supply numeric samples and aware times.
+  Naive legacy times cannot verify an observation.
   `report --json` includes a `cost_scope` explanation. Existing spend fields
   retain their names and sum modeled finding costs within each scan or group.
 - **Overrides and exports.** CLI `--data-dir` or `NERVSTACK_DATA_DIR` selects

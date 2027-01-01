@@ -13,6 +13,7 @@ from pydantic import (
     AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     JsonValue,
@@ -84,6 +85,12 @@ class Resource(_Contract):
     monthly_cost_usd: float | None = Field(default=None, ge=0)
 
 
+def _number(value: object) -> object:
+    if type(value) not in (int, float) or (type(value) is int and abs(value) > 2**53):
+        raise ValueError("Invalid observation number.")
+    return value
+
+
 class Observation(_Contract):
     identity: ResourceIdentity
     source: Component
@@ -93,7 +100,7 @@ class Observation(_Contract):
     requested_start: Instant | None = None
     requested_end: Instant | None = None
     timestamps: tuple[Instant, ...]
-    values: tuple[float, ...]
+    values: tuple[Annotated[float, BeforeValidator(_number)], ...]
     complete: bool
     issue: Message | None = None
 

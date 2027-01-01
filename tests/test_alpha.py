@@ -1183,3 +1183,18 @@ def test_untrusted_profile_configuration_and_server_gate(provider, monkeypatch):
     with pytest.raises(aws.ProviderError):
         aws.profile_names()
     assert not provider.calls
+
+
+def test_guided_telemetry_failure_and_history(guided, provider):
+    provider.instance = True
+    provider.errors["GetMetricData"] = "AccessDenied"
+    response = guided.post(ANALYZE, json=connect(guided))
+    assert response.status_code == 200 and provider.private not in response.text
+    data = response.json()
+    saved = guided.get(HISTORY + "/" + data["scan_id"]).json()
+    assert saved["telemetry_gaps"] == data["telemetry_gaps"] == 1
+    for report in (data, saved):
+        (cpu,) = (r for r in report["offenders"] if r["resource_type"] == "ec2_instance")
+        assert cpu["telemetry_quality"]["reason"] == "permission_denied"
+        assert cpu["telemetry_quality"]["coverage"] is None
+        assert cpu["evidence_status"] == "insufficient"

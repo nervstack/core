@@ -49,6 +49,7 @@ from nervstack.storage.lakehouse import (
     validate_partitions,
     validate_storage,
 )
+from nervstack.telemetry import QUALITY_KEY, describe
 
 app = typer.Typer(
     name="nervstack",
@@ -472,7 +473,7 @@ def scan(
     for finding, verdict in zip(report.findings, report.verdicts, strict=True):
         console.print(
             f"{finding.name or finding.resource_id} [{verdict.evidence_status.value}] "
-            f"{verdict.rationale}",
+            f"{verdict.rationale} {describe(finding.metadata[QUALITY_KEY])}",
             markup=False,
             highlight=False,
         )
@@ -593,7 +594,8 @@ def report(
     console.print(off_table)
     for row in offenders:
         console.print(
-            f"{row['name'] or row['resource_id']} [{row['evidence_status']}] {row['rationale']}",
+            f"{row['name'] or row['resource_id']} [{row['evidence_status']}] {row['rationale']} "
+            f"{describe(row['telemetry_quality'])} (stored)",
             markup=False,
             highlight=False,
         )

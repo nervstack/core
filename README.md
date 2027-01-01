@@ -139,6 +139,9 @@ The CLI and FastAPI dashboard share a [scan pipeline](docs/architecture.md).
    UTC hour in the selected window must have a valid observation. Seven days
    require 168 observations. Protection and local policy apply even when a
    workload looks idle. Structural findings use inventory evidence.
+   Open a finding or use `nervstack report --json` to inspect
+   [telemetry quality](docs/architecture.md#telemetry-quality). A measured zero
+   counts as an observation. Unknown coverage stays unknown.
 3. **Review.** Inspect reasons, estimates and gaps. DuckDB stores history
    and Parquet holds exported findings and metrics. Managed CLI and guided
    AWS histories are separated by account. Reopening a report never

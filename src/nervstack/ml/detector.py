@@ -15,7 +15,6 @@ from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
 from nervstack.policy import actionable_savings, gp3_savings, protection_reason
-from nervstack.scanners.cloudwatch import telemetry_issue
 from nervstack.schemas import (
     ActionType,
     EvidenceStatus,
@@ -26,6 +25,7 @@ from nervstack.schemas import (
     WorkloadPattern,
     utc_now,
 )
+from nervstack.telemetry import QUALITY_KEY, Quality, State, assess
 
 HOURS_PER_DAY = 24
 HOURS_PER_WEEK = 168
@@ -73,7 +73,7 @@ class WorkloadDetector:
         lookback_days: int | None = None,
     ) -> tuple[list[ResourceFinding], list[MLVerdict]]:
         """Classify observations separately from eligibility for an action."""
-        anchor = observation_time or utc_now()
+        anchor = observation_time if observation_time is not None else utc_now()
 
         # Only reuse pure calculations on identical, independently validated inputs.
         # Never retain evidence or model outputs between scans.
@@ -84,20 +84,28 @@ class WorkloadDetector:
         updated = []
         verdicts = []
         for finding in findings:
-            verdict = self.classify_resource(
-                finding,
-                metrics_map.get(finding.resource_id),
-                _features=features,
-                observation_time=anchor,
-                lookback_days=lookback_days,
-            )
+            series = metrics_map.get(finding.resource_id)
+            quality = assess(finding, series, anchor, lookback_days)
+            verdict = self._classify(finding, series, quality, features)
             verdicts.append(verdict)
             metadata = finding.metadata.copy()
-            series = metrics_map.get(finding.resource_id)
-            if series is not None:
-                metadata["telemetry"] = series.model_dump(
-                    mode="json", exclude={"timestamps", "values"}
-                ) | {"sample_count": len(series.timestamps)}
+            metadata.pop("telemetry", None)
+            metadata[QUALITY_KEY] = quality.projection()
+            if series is not None and (
+                quality.valid is not None or quality.state == State.UNAVAILABLE
+            ):
+                metadata["telemetry"] = {
+                    "resource_id": finding.resource_id,
+                    "region": finding.region,
+                    "metric_name": quality.metric_name,
+                    "unit": quality.unit,
+                    "period_seconds": quality.period_seconds,
+                    "requested_start": metadata[QUALITY_KEY]["requested_start"],
+                    "requested_end": metadata[QUALITY_KEY]["requested_end"],
+                    "collection_complete": series.collection_complete,
+                    "collection_issue": quality.issue() if series.collection_issue else None,
+                    "sample_count": len(series.timestamps),
+                }
             updated.append(
                 finding.model_copy(
                     update={
@@ -118,6 +126,17 @@ class WorkloadDetector:
         _features=None,
     ) -> MLVerdict:
         """Check collection integrity before running hourly statistical models."""
+        quality = assess(
+            finding,
+            series,
+            observation_time if observation_time is not None else utc_now(),
+            lookback_days,
+        )
+        return self._classify(finding, series, quality, _features)
+
+    def _classify(
+        self, finding: ResourceFinding, series: MetricSeries | None, quality: Quality, _features
+    ) -> MLVerdict:
         kind = finding.resource_type
         protection = protection_reason(finding)
         if kind not in {
@@ -129,7 +148,7 @@ class WorkloadDetector:
                 return self._defer(finding, protection, EvidenceStatus.PROTECTED)
             return self._classify_structural_resource(finding)
 
-        issue = telemetry_issue(finding, series, observation_time or utc_now(), lookback_days)
+        issue = quality.issue()
         if issue or series is None:
             verdict = self._defer(finding, issue or "Missing telemetry.")
         else:

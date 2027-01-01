@@ -395,6 +395,7 @@ async def create_scan(req: ScanRequest, local: Local) -> dict[str, Any]:
         "total_potential_savings_usd": report.total_potential_savings_usd,
         "waste_by_service": by_service,
         "offenders": offenders,
+        "telemetry_gaps": report.telemetry_gaps,
         "incomplete_inventory": [
             w["scope"]
             for w in report.warnings

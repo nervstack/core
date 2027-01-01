@@ -346,12 +346,15 @@ def test_cli_contract_round_trip_and_history(monkeypatch, tmp_path):
     result = CliRunner().invoke(cli.app, ["scan", "--demo", "--data-dir", "."])
     assert result.exit_code == 0, result.output
     assert seen == [(VERSION, VERSION)]
+    assert "Telemetry sufficient" in result.output
     with FinOpsLakehouse(Settings(data_dir=tmp_path), read_only=True) as lake:
         (report,) = lake.get_scan_trend()
         assert report["total_monthly_spend_usd"] == 1260.99 and report["telemetry_gaps"] == 0
         assert report["total_potential_savings_usd"] == 0
         rows = lake.get_top_offenders(report["scan_id"])
         assert len(rows) == 10 and all("scope" not in row for row in rows)
+        assert sum(r["telemetry_quality"]["suitable"] for r in rows) == 5
+        assert all(r["metadata"] is None for r in rows)
     assert list(Path("lake").rglob("*.parquet"))
 
 
@@ -414,3 +417,29 @@ def test_reject_contradictory_completeness(complete, flag, settings):
     item = aws._resource(finding(metadata={flag: not complete}), aws.DEMO, settings.aws_regions)
     with pytest.raises(CollectionError, match="Conflicting"):
         aws._finding(item.model_copy(update={"complete": complete}), settings.aws_regions)
+
+
+async def test_nested_quality_boundary(adapter, settings, monkeypatch):
+    row = finding(metadata={"_telemetry_quality": {"suitable": True}})
+    inventory_stubs(monkeypatch, [row])
+    series = seed_moto.build_hourly_series(
+        row.resource_id, "CPUUtilization", "Percent", 168, "zero", NOW
+    )
+    metrics_stub(monkeypatch, {row.resource_id: series})
+    inventory, telemetry = await collect(adapter, aws.DEMO)
+    inputs = aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
+    assert "_telemetry_quality" not in inputs.findings[0].metadata
+    (obs,) = telemetry.items
+    for change in (
+        {"values": (True,) * 168},
+        {"values": (2**53 + 1,) * 168},
+        {"source": "other"},
+        {"complete": False},
+        {"issue": "unverified"},
+    ):
+        forged = telemetry.model_copy(update={"items": (obs.model_copy(update=change),)})
+        with pytest.raises(CollectionError):
+            aws.for_analysis(inventory, forged, aws.DEMO, settings, NOW)
+    inventory.items[0].attributes["bad"] = object()
+    with pytest.raises(CollectionError):
+        aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)

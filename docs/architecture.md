@@ -190,6 +190,38 @@ skip ML. There is no interpolation. Interrupted pages retain usable samples
 for investigation. Equal IDs across regions cannot share evidence. Scans
 bypass the disk metric cache because it lacks verified account identity.
 
+### Telemetry quality
+
+`telemetry.assess` checks the AWS handoff, detector inputs and stored summaries.
+`telemetry_issue()` wraps the same decision. The fetcher carries a bounded
+reason, received count and query completion flag in the existing version 1
+observation limitation. Unrecognized limitations block classification.
+
+| State | Meaning |
+| --- | --- |
+| `sufficient` | The expected signal passed every check for at least seven complete days. Only behavioral observation is supported. |
+| `partial` | Hours are missing, the window is shorter than seven days or the provider reported partial data. |
+| `missing` | No series was supplied or a completed query returned no samples. |
+| `invalid` | A response, association, window, sample, timestamp order or collection flag is inconsistent. |
+| `unavailable` | A request, permission or pagination failure, or an unresolved collection limitation, prevents verification. |
+| `unverified` | Required metadata or trustworthy historical context is absent. |
+| `not_applicable` | This resource kind has no required behavioral metric. Inventory and recovery checks still apply. |
+
+Structural resources skip the signal gate and gap count. Otherwise the gate
+checks presence, collection flags, association, sampling metadata and window
+before counting. For an aligned window, collection failure takes precedence
+over invalid points, then partial or empty results, then suitability.
+Provider identity conflicts and operation-policy failures still stop the scan.
+
+`expected` is the number of closed UTC hours requested at scan start.
+`received` counts returned values before filtering. `valid` counts unique
+on-grid hours with a valid value, including measured zero. `missing` is
+expected minus valid and `coverage` is valid divided by expected (0–1).
+Unknown quantities are null. A completed query can yield sparse or invalid
+samples. Duplicate hours, ordering errors or interrupted pagination can
+leave coverage at 1 while `suitable` remains false. No gaps are filled.
+Protection and proposal eligibility are evaluated separately.
+
 ## From observations to recommendations
 
 The detector computes peaks, idle runs, autocorrelation and Holt-Winters

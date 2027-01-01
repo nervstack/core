@@ -37,6 +37,7 @@ from nervstack.scanners.ec2_ebs import EC2EBSScanner
 from nervstack.scanners.network_s3 import NetworkS3Scanner
 from nervstack.scanners.rds import RDSScanner
 from nervstack.schemas import MetricSeries, MLVerdict, ResourceFinding, ResourceType
+from nervstack.telemetry import QUALITY_KEY, utc
 
 _active: ContextVar[Scope | None] = ContextVar("aws_collection_scope", default=None)
 DEMO = Scope(provider="aws", namespace="aws", authority="demo", synthetic=True)
@@ -142,7 +143,9 @@ def _finding(item: Resource, regions: list[str]) -> ResourceFinding:
         or item.monthly_cost_usd is None
     ):
         raise CollectionError("Incompatible AWS inventory.")
-    metadata = item.attributes
+    metadata = item.attributes.copy()
+    metadata.pop(QUALITY_KEY, None)
+    metadata.pop("telemetry", None)
     flags = ("inventory_complete", "enumeration_complete")
     if any(key in metadata and metadata[key] is not item.complete for key in flags):
         raise CollectionError("Conflicting inventory completeness.")
@@ -233,6 +236,10 @@ class AWSAdapter:
             item = by_id.get(key)
             if (
                 item is None
+                or not isinstance(series, MetricSeries)
+                or series.model_fields_set.difference(MetricSeries.model_fields)
+                or not isinstance(series.timestamps, list)
+                or not isinstance(series.values, list)
                 or series.resource_id != key
                 or series.region != item.identity.location
                 or not {"unit", "period_seconds"} <= series.model_fields_set
@@ -302,6 +309,11 @@ def for_analysis(
 ) -> AnalysisInputs:
     """Only the existing AWS metric per kind can enter raw-ID reports."""
     _require_access(scope, settings)
+    try:
+        inventory = Inventory.model_validate(inventory)
+        telemetry = Telemetry.model_validate(telemetry)
+    except ValidationError:
+        raise CollectionError("Invalid collection envelope.") from None
     if (
         inventory.scope != scope
         or telemetry.scope != scope
@@ -312,7 +324,10 @@ def for_analysis(
     by_id = _index(inventory, scope)
     findings = [_finding(item, settings.aws_regions) for item in inventory.items]
     metrics = {}
-    end = started_at.replace(minute=0, second=0, microsecond=0)
+    instant = utc(started_at)
+    if instant is None:
+        raise CollectionError("Invalid scan time.")
+    end = instant.replace(minute=0, second=0, microsecond=0)
     start = end - timedelta(days=settings.lookback_days)
     for obs in telemetry.items:
         key = obs.identity.native_id

@@ -104,6 +104,7 @@ only-include = [
     "src/nervstack/scanners/network_s3.py",
     "src/nervstack/scanners/rds.py",
     "src/nervstack/schemas.py",
+    "src/nervstack/telemetry.py",
     "src/nervstack/storage/__init__.py",
     "src/nervstack/storage/lakehouse.py",
 ]
