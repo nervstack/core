@@ -251,6 +251,47 @@ requires EC2 CPU at or below 2.5% with zero bytes in and out, or all zeros
 for RDS or NAT. Hours outside those thresholds identify activity signals.
 These descriptive counts supply no authority to change infrastructure.
 
+## Seasonal evidence
+
+`ml/seasonality.py` uses the same activity thresholds as joint quiet hours.
+EC2 CPU is active above 2.5%. EC2 network bytes and every registered RDS
+and NAT signal are active above zero. Each metric has its own binary mask.
+The detector never pools different signals to establish recurrence.
+
+Phase zero is the first requested UTC hour. The complete, ordered grid makes
+phase the number of hours since that instant modulo 24 or 168. Each test
+uses consecutive whole cycles from that same start. The trailing partial
+week still contributes to daily and full-window activity. No data crosses
+scans. For each metric and period the detector does the following.
+
+1. Reserve the last complete cycle as a chronological holdout. Use only
+   preceding complete cycles to select phases active in at least 80% of them.
+   A template needs active and quiet phases.
+2. For each cycle, count active phases shared with the template. Divide by
+   the cycle's active hours for precision and by the template's active hours
+   for recall. Both must reach 80%. The implementation compares integer
+   products. Empty and all-active cycles cannot match. Undefined fractions
+   are null.
+3. Require the holdout and at least 80% of preceding cycles to match.
+   Require at least two distinct active runs within the complete cycles
+   so one continuous burst across a boundary cannot qualify.
+4. Record `observed_recurrence` after at least seven daily or three weekly
+   cycles pass the history requirement and the overlap tests succeed.
+   Two matching weeks support only `possible_recurrence`. A daily match
+   suppresses a weekly harmonic on that same metric. A different signal
+   can independently show weekly recurrence.
+
+Each period retains its state and supporting names. Overall evidence
+prioritizes observed, then possible recurrence. Otherwise a short weekly
+window yields `insufficient_history` even if the daily assessment found
+`no_recurrence_observed`. With enough history, failure to establish a
+pattern means only that it was absent from this test. Failed telemetry
+gives `insufficient_evidence` without joint statistics. Structural findings
+use `not_applicable`. Neither weekly history nor seasonality changes gap counts.
+Only observed recurrence earns the legacy `periodic_batch` label on new
+scans. It describes timing without inferring job type or owner intent.
+Behavioral findings retain `no_action` and zero actionable savings.
+
 ## From observations to recommendations
 
 One insufficient signal makes workload behavior unknown. Recovery and
@@ -260,7 +301,12 @@ forecasts. After identity and coverage checks, up to 64
 identical regional vectors and thresholds can reuse statistical features
 within one analysis. No verdicts or telemetry are shared between scans.
 
-The existing periodic CPU guard runs first. EC2 low activity requires mean
+Spikes and autocorrelation can block a low-activity conclusion. They
+cannot establish recurrence. Constant series have undefined correlation
+and retain zero in the legacy diagnostic. Failed, nonconvergent or nonfinite
+forecasts block low activity. An exact constant can supply its own labeled
+value. Isolation Forest and Holt-Winters run only on EC2 CPU. EC2 low
+activity requires all CPU readings at or below 2.5%, mean
 CPU below 2.5%, p95 and forecast peak below 5%, maximum below 10%, at
 least 168 consecutive idle hours, weekly autocorrelation below 0.35 and
 zero traffic in both directions throughout. RDS and NAT require every
@@ -305,9 +351,12 @@ bundle contains `patches.json`, `remediation.patch` and `PR_SUMMARY.md`.
 `storage/lakehouse.py` ingests scan metadata, findings, metrics, verdicts
 and patches into DuckDB and exports findings and metrics to Parquet.
 The metric key includes scan ID, resource ID, metric name and timestamp.
-The primary `_telemetry_quality` and combined `_workload_evidence` metadata
+The primary `_telemetry_quality`, combined `_workload_evidence` and version 1
+`_seasonal_evidence` metadata
 are checked against actual series before writing and revalidated against
-the registry and scan window on read. Missing combined history stays
+the registry and scan window on read. The seasonal reader checks counts,
+overlap fractions, metric order and aggregate states against the recorded
+quality. Missing combined or seasonal history stays
 unverified. Stored points cannot refresh or upgrade historical evidence.
 The writer streams Arrow batches per metric series with one DuckDB thread
 to limit peak memory. Re-ingesting a scan ID replaces the entire DuckDB

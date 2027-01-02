@@ -37,6 +37,7 @@ from nervstack.scanners.rds import RDSScanner
 from nervstack.schemas import MetricSeries, MLVerdict, ResourceFinding, ResourceType
 from nervstack.telemetry import (
     QUALITY_KEY,
+    SEASONAL_KEY,
     WORKLOAD_KEY,
     MetricMap,
     assess_workload,
@@ -151,6 +152,8 @@ def _finding(item: Resource, regions: list[str]) -> ResourceFinding:
     metadata = item.attributes.copy()
     metadata.pop(QUALITY_KEY, None)
     metadata.pop(WORKLOAD_KEY, None)
+    metadata.pop(SEASONAL_KEY, None)
+    metadata.pop("seasonal_evidence", None)
     metadata.pop("telemetry", None)
     metadata.pop("telemetry_quality", None)
     metadata.pop("workload_evidence", None)

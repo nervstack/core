@@ -13,6 +13,7 @@ from nervstack.schemas import MetricSeries, ResourceFinding, ResourceType
 
 QUALITY_KEY = "_telemetry_quality"
 WORKLOAD_KEY = "_workload_evidence"
+SEASONAL_KEY = "_seasonal_evidence"
 HOURLY_PERIOD_SECONDS = 3600
 EC2_IDLE_PERCENT = 2.5
 MetricMap = dict[str, dict[str, MetricSeries]]
@@ -31,6 +32,12 @@ class MetricSpec:
     unit: Literal["Percent", "Bytes", "Count", "Count/Second"]
     role: Literal["primary", "secondary"]
     period_seconds: int = HOURLY_PERIOD_SECONDS
+
+    @property
+    def quiet_threshold(self) -> float:
+        if self.kind == ResourceType.EC2_INSTANCE and self.role == "primary":
+            return EC2_IDLE_PERCENT
+        return 0
 
 
 def _signals(kind, namespace, dimension, *definitions) -> tuple[MetricSpec, ...]:
@@ -507,13 +514,8 @@ def assess_workload(
         # Legacy callers can omit days. Anchor subsequent checks to the same grid.
         if lookback_days is None and quality.expected:
             lookback_days = quality.expected // 24
-        threshold = (
-            EC2_IDLE_PERCENT
-            if (kind == ResourceType.EC2_INSTANCE and spec.role == "primary")
-            else 0
-        )
-        thresholds.append(threshold)
-        if quality.suitable and series is not None and max(series.values) > threshold:
+        thresholds.append(spec.quiet_threshold)
+        if quality.suitable and series is not None and max(series.values) > spec.quiet_threshold:
             activity.append(name)
     quiet = longest = None
     if qualities and all(q.suitable for q in qualities):

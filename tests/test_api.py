@@ -334,7 +334,13 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         trend = client.get(SCANS).json()["scans"][0]
         assert trend["protected_count"] == 3 and trend["insufficient_count"] == 3
         assert sum(row["evidence_status"] == "observed" for row in rows) == 4
-        assert sum(row["workload_pattern"] == "periodic_batch" for row in rows) == 1
+        assert all(row["workload_pattern"] != "periodic_batch" for row in rows)
+        (batch,) = [r for r in rows if r["seasonal_evidence"]["state"] == "possible_recurrence"]
+        assert batch["evidence_status"] == "protected" and batch["workload_pattern"] == "healthy"
+        weekly = batch["seasonal_evidence"]["periods"][1]
+        assert weekly["recurring_metrics"] == ["CPUUtilization"]
+        assert weekly["complete_cycles"] == 2 and weekly["minimum_cycles"] == 3
+        assert batch["estimated_monthly_savings_usd"] == 0
         assert all(row["rationale"] and row["recommended_action"] == "no_action" for row in rows)
         snapshots = [r for r in rows if r["resource_type"] == "ebs_snapshot"]
         assert len(snapshots) == 2 and all(r["evidence_status"] == "protected" for r in snapshots)
@@ -616,6 +622,30 @@ def test_dashboard_browser(cached_volume, token):
         page.press("#rows button", "Enter")
         assert "Eligible for review" in page.inner_text("dialog")
         assert "Telemetry not applicable" in page.inner_text("dialog")
+        from nervstack.ml.seasonality import assess_seasonality
+        from tests.test_multi_metric import END, RDS, group, resource
+
+        row = resource(RDS)
+        for days, label in (
+            (7, "insufficient seasonal history"),
+            (14, "possible recurrence"),
+            (21, "observed recurrence"),
+        ):
+            signals = group(row, days)
+            signals["WriteIOPS"].values[::168] = [1] * (days // 7)
+            _, seasonal = assess_seasonality(row, signals, END, days)
+            page.evaluate(
+                "s => investigate({...current.offenders[0], seasonal_evidence:s})",
+                seasonal.projection(),
+            )
+            text = page.inner_text("dialog")
+            assert (
+                f"Weekly · {label}" in text and f"{days // 7} complete cycles, 3 required" in text
+            )
+            if days >= 14:
+                assert f"WriteIOPS · {days // 7} cycles matched" in text
+        page.evaluate("() => investigate({...current.offenders[0], seasonal_evidence:null})")
+        assert "Seasonal history unverified" in page.inner_text("dialog")
         for state, valid, text in (
             ("partial", 167, "167 of 168"),
             ("unavailable", None, "Coverage unknown"),
@@ -1228,5 +1258,7 @@ def test_external_multi_metric_history(stored_reports, token):
         (stored,) = data["offenders"]
         assert stored["workload_evidence"]["activity_signals"] == ["WriteIOPS"]
         assert stored["workload_evidence"]["joint_quiet_hours"] == 167
+        assert stored["seasonal_evidence"]["state"] == "insufficient_history"
+        assert data["telemetry_gaps"] == 0
         assert stored["metadata"] is None and stored["recommended_action"] == "no_action"
         assert client.post(PREVIEW, json={"scan_id": "external", "demo": False}).status_code == 403

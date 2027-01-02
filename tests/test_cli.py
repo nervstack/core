@@ -74,6 +74,10 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
     report_payload = json.loads(report_res.output)
     assert len(report_payload["waste_by_service"]) > 0
     assert len(report_payload["top_offenders"]) == 10
+    seasons = [r["seasonal_evidence"] for r in report_payload["top_offenders"]]
+    assert sum(s["state"] == "possible_recurrence" for s in seasons) == 1
+    assert "Weekly possible recurrence" in " ".join(scan_res.output.split())
+    assert report_payload["selected_scan"]["telemetry_gaps"] == 0
     assert all(
         row["evidence_status"] and row["rationale"] for row in report_payload["top_offenders"]
     )
@@ -81,6 +85,7 @@ def test_cli_scan_report_patch_and_ddl(tmp_path: Path, monkeypatch: pytest.Monke
     assert report_payload["selected_scan"]["total_monthly_spend_usd"] == 1260.99
     printed = runner.invoke(app, ["report", "--data-dir", str(data_dir), "--limit", "1"])
     assert printed.exit_code == 0, printed.output
+    assert "Seasonality" in printed.output or "complete cycles" in " ".join(printed.output.split())
     for text in (scan_res.output, printed.output, report_payload["cost_scope"], summary):
         assert "scan findings only" in text
         assert "attached gp3 volumes" in text and "AWS billing for total account spend" in text

@@ -14,6 +14,7 @@ from sklearn.ensemble import IsolationForest
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 
+from nervstack.ml.seasonality import SeasonalEvidence, SeasonalState, assess_seasonality
 from nervstack.policy import actionable_savings, gp3_savings, protection_reason
 from nervstack.schemas import (
     ActionType,
@@ -27,11 +28,11 @@ from nervstack.schemas import (
 from nervstack.telemetry import (
     EC2_IDLE_PERCENT,
     QUALITY_KEY,
+    SEASONAL_KEY,
     WORKLOAD_KEY,
     Signals,
     State,
     WorkloadEvidence,
-    assess_workload,
     signal_map,
 )
 
@@ -61,8 +62,9 @@ class SignalFeatures:
     idle_streak_hours: int
     daily_autocorr: float
     weekly_autocorr: float
-    forecast_peak_7d: float
+    forecast_peak_7d: float | None
     anomaly_fraction: float
+    forecast_kind: str = "unavailable"
 
 
 class WorkloadDetector:
@@ -95,15 +97,17 @@ class WorkloadDetector:
         verdicts = []
         for finding in findings:
             group = signal_map(finding.resource_type, metrics_map.get(finding.resource_id))
-            evidence = assess_workload(finding, group, anchor, lookback_days)
+            evidence, seasonal = assess_seasonality(finding, group, anchor, lookback_days)
             quality = evidence.primary
             series = group.get(quality.metric_name)
-            verdict = self._classify(finding, group, evidence, features)
+            verdict = self._classify(finding, group, evidence, seasonal, features)
             verdicts.append(verdict)
             metadata = finding.metadata.copy()
             metadata.pop("telemetry", None)
             metadata[QUALITY_KEY] = quality.projection()
             metadata[WORKLOAD_KEY] = evidence.projection()
+            metadata.pop("seasonal_evidence", None)
+            metadata[SEASONAL_KEY] = seasonal.projection()
             if series is not None and (
                 quality.valid is not None or quality.state == State.UNAVAILABLE
             ):
@@ -139,18 +143,23 @@ class WorkloadDetector:
         _features=None,
     ) -> MLVerdict:
         """Check collection integrity before running hourly statistical models."""
-        evidence = assess_workload(
+        evidence, seasonal = assess_seasonality(
             finding,
             series,
             observation_time if observation_time is not None else utc_now(),
             lookback_days,
         )
         return self._classify(
-            finding, signal_map(finding.resource_type, series), evidence, _features
+            finding, signal_map(finding.resource_type, series), evidence, seasonal, _features
         )
 
     def _classify(
-        self, finding: ResourceFinding, group: Mapping, evidence: WorkloadEvidence, _features
+        self,
+        finding: ResourceFinding,
+        group: Mapping,
+        evidence: WorkloadEvidence,
+        seasonal: SeasonalEvidence,
+        _features,
     ) -> MLVerdict:
         kind = finding.resource_type
         protection = protection_reason(finding)
@@ -173,7 +182,7 @@ class WorkloadDetector:
                 else self.extract_features(values, EC2_IDLE_PERCENT)
             )
             network = [name for name in evidence.activity if name != evidence.primary.metric_name]
-            verdict = self._classify_ec2(finding, features, network)
+            verdict = self._classify_ec2(finding, features, network, bool(evidence.activity))
         else:
             active = bool(evidence.activity)
             detail = (
@@ -199,6 +208,28 @@ class WorkloadDetector:
                 idle_streak_hours=evidence.longest_quiet,
                 rationale=detail + " These observations cannot establish health or dependencies.",
             )
+        if seasonal.state == SeasonalState.OBSERVED:
+            verdict.workload_pattern = WorkloadPattern.PERIODIC_BATCH
+        for period in seasonal.periods:
+            if period["recurring_metrics"]:
+                label = "Observed" if period["state"] == SeasonalState.OBSERVED else "Possible"
+                verdict.rationale += (
+                    f" {label} {period['period']} recurrence on "
+                    f"{', '.join(period['recurring_metrics'])} "
+                    f"({period['complete_cycles']} complete cycles)."
+                )
+        if seasonal.state in (SeasonalState.OBSERVED, SeasonalState.POSSIBLE):
+            verdict.rationale += " Recurrence cannot establish future demand or a safe stop window."
+        elif evidence.activity and seasonal.periods:
+            # Daily cycles cover the entire validated window, including partial weeks.
+            single = [
+                s["metric_name"]
+                for s in seasonal.periods[0]["signals"]
+                if s["active_runs"] == 1 and s["active_hours"] < evidence.primary.expected
+            ]
+            if single:
+                verdict.rationale += f" One active interval on {', '.join(single)}."
+            verdict.rationale += " Recurrence was not established in this window."
         if kind == ResourceType.NAT_GATEWAY:
             endpoint = finding.metadata.get("has_s3_gateway_endpoint")
             verdict.rationale += (
@@ -262,7 +293,12 @@ class WorkloadDetector:
             idle_streak_hours=idle_streak,
             daily_autocorr=daily_ac,
             weekly_autocorr=weekly_ac,
-            forecast_peak_7d=round(forecast_peak, 4),
+            forecast_peak_7d=round(forecast_peak, 4) if forecast_peak is not None else None,
+            forecast_kind="unavailable"
+            if forecast_peak is None
+            else "constant"
+            if np.all(arr == arr[0])
+            else "holt_winters",
             anomaly_fraction=round(anomaly_frac, 4),
         )
 
@@ -271,46 +307,28 @@ class WorkloadDetector:
         finding: ResourceFinding,
         feat: SignalFeatures,
         network: list[str],
+        active: bool,
     ) -> MLVerdict:
-        has_weekly_seasonality = (
+        correlated = (
             feat.weekly_autocorr >= PERIODIC_AUTOCORR_MIN
             or feat.daily_autocorr >= PERIODIC_AUTOCORR_MIN
         )
-        has_batch_spikes = (
+        spikes = (
             feat.p95 >= EC2_BATCH_SPIKE_P95_MIN
             or feat.max_val >= 40.0
             or feat.burst_ratio_p99_mean >= EC2_BATCH_BURST_RATIO_MIN
-            or feat.forecast_peak_7d >= EC2_BATCH_SPIKE_P95_MIN
+            or (
+                feat.forecast_peak_7d is not None
+                and feat.forecast_peak_7d >= EC2_BATCH_SPIKE_P95_MIN
+            )
         )
 
-        # 1. Periodic Batch Guardrail: long idle windows + recurring spikes
-        if feat.idle_streak_hours >= EC2_BATCH_IDLE_STREAK_MIN and (
-            has_weekly_seasonality or has_batch_spikes
-        ):
-            confidence = min(
-                0.98,
-                round(0.72 + 0.25 * max(feat.weekly_autocorr, feat.daily_autocorr, 0.4), 2),
-            )
-            return MLVerdict(
-                resource_id=finding.resource_id,
-                workload_pattern=WorkloadPattern.PERIODIC_BATCH,
-                recommended_action=ActionType.NO_ACTION,
-                evidence_status=EvidenceStatus.OBSERVED,
-                confidence_score=confidence,
-                weekly_autocorr=feat.weekly_autocorr,
-                burst_ratio_p99_mean=feat.burst_ratio_p99_mean,
-                idle_streak_hours=feat.idle_streak_hours,
-                rationale=(
-                    f"Periodic batch workload detected (max CPU {feat.max_val:.1f}%, "
-                    f"burst ratio {feat.burst_ratio_p99_mean:.1f}x, weekly autocorr "
-                    f"{feat.weekly_autocorr:.2f}, 7d forecast peak {feat.forecast_peak_7d:.1f}%). "
-                    "CPU alone cannot establish an approved stop window."
-                ),
-            )
-
-        # 2. Low utilization: sustained near-zero CPU, no seasonal periodicity, flat 7d forecast
+        # Legacy diagnostics may veto low activity but cannot establish recurrence.
+        guarded = feat.idle_streak_hours >= EC2_BATCH_IDLE_STREAK_MIN and (correlated or spikes)
         if (
-            not network
+            not active
+            and not guarded
+            and feat.forecast_peak_7d is not None
             and feat.mean < EC2_ZOMBIE_MEAN_MAX
             and feat.p95 < EC2_ZOMBIE_P95_MAX
             and feat.max_val < 10.0
@@ -341,6 +359,10 @@ class WorkloadDetector:
             if network
             else " CPU did not meet the sustained low-activity criteria."
         )
+        if active and not network:
+            traffic += f" CPU activity observed (maximum {feat.max_val:.2f}%)."
+        if feat.forecast_peak_7d is None:
+            traffic += " Forecast unavailable."
         return MLVerdict(
             resource_id=finding.resource_id,
             workload_pattern=WorkloadPattern.HEALTHY,
@@ -459,11 +481,13 @@ class WorkloadDetector:
         return round(max(-1.0, min(1.0, corr)), 4)
 
     @staticmethod
-    def _forecast_holt_winters_peak(arr: np.ndarray) -> float:
-        """Forecast 7 days (168h) ahead via additive Holt-Winters with adaptive fallback."""
+    def _forecast_holt_winters_peak(arr: np.ndarray) -> float | None:
+        """A fitted diagnostic or exact constant. An unavailable fit cannot pass the guard."""
         n = int(arr.size)
-        if n == 0 or float(np.std(arr)) < 1e-6:
-            return float(arr[-1]) if n > 0 else 0.0
+        if not n or not np.isfinite(arr).all():
+            return None
+        if np.all(arr == arr[0]):
+            return float(arr[0])
 
         seasonal_periods: int | None = None
         if n >= 2 * HOURS_PER_WEEK:
@@ -473,8 +497,8 @@ class WorkloadDetector:
 
         try:
             with warnings.catch_warnings():
-                warnings.simplefilter("ignore", ConvergenceWarning)
-                warnings.simplefilter("ignore", RuntimeWarning)
+                warnings.simplefilter("error", ConvergenceWarning)
+                warnings.simplefilter("error", RuntimeWarning)
                 if seasonal_periods is not None:
                     model = ExponentialSmoothing(
                         arr,
@@ -486,11 +510,23 @@ class WorkloadDetector:
                     model = ExponentialSmoothing(arr, trend=None, seasonal=None)
 
                 fitted = model.fit(optimized=True)
-                forecast = fitted.forecast(HOURS_PER_WEEK)
-                peak = float(np.max(forecast))
-                return max(0.0, peak) if not math.isnan(peak) else float(np.max(arr))
-        except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError):
-            return float(np.percentile(arr, 95))
+                if not getattr(fitted, "mle_retvals", {}).get("success", False):
+                    return None
+                forecast = np.asarray(fitted.forecast(HOURS_PER_WEEK), dtype=float)
+                if forecast.shape != (HOURS_PER_WEEK,) or not np.isfinite(forecast).all():
+                    return None
+                return max(0.0, float(np.max(forecast)))
+        except (
+            ValueError,
+            RuntimeError,
+            ArithmeticError,
+            np.linalg.LinAlgError,
+            ConvergenceWarning,
+            RuntimeWarning,
+            TypeError,
+            AttributeError,
+        ):
+            return None
 
     def _isolation_forest_anomaly_fraction(self, arr: np.ndarray) -> float:
         """Quantify bursty outlier hours using 3D rolling window Isolation Forest."""

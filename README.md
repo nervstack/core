@@ -54,6 +54,8 @@ The default two-region fixture contains 14 days of synthetic metrics across
 17 series. Compare the two low-CPU instances. Only one has silent network
 interfaces. The database shows reads without connections, and the NAT
 gateway receives bytes even though its primary egress metric is zero.
+The protected Sunday worker shows **possible weekly recurrence**. Its two
+matching weeks fall short of the three required for observed recurrence.
 Look for **10 findings, $1,260.99 in modeled monthly cost, $0.00 in
 estimated actionable savings and zero Terraform proposals**.
 
@@ -147,7 +149,11 @@ The CLI and FastAPI dashboard share a [scan pipeline](docs/architecture.md).
    [telemetry quality](docs/architecture.md#telemetry-quality). A measured zero
    counts as an observation. Unknown coverage stays unknown. Check
    `workload_evidence` for the combined result. Older reports may have only
-   primary `telemetry_quality`. Scans stop before telemetry collection if
+   primary `telemetry_quality`. The [seasonal evidence](docs/architecture.md#seasonal-evidence)
+   in `seasonal_evidence` tests each metric for recurring activity over at least
+   seven complete days or three complete weeks. A short weekly history does
+   not create a telemetry gap. These observations cannot authorize scheduling,
+   resizing or removal. Scans stop before telemetry collection if
    the plan exceeds two million hourly points.
 3. **Review.** Inspect reasons, estimates and gaps. DuckDB stores history
    and Parquet holds exported findings and metrics. Managed CLI and guided

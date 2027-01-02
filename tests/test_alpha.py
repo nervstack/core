@@ -1247,6 +1247,8 @@ def test_guided_primary_only_is_one_gap(guided, provider, monkeypatch):
         assert cpu["telemetry_quality"]["suitable"]
         combined = cpu["workload_evidence"]
         assert combined["insufficient_metrics"] == ["NetworkIn", "NetworkOut"]
+        assert cpu["seasonal_evidence"]["state"] == "insufficient_evidence"
+        assert cpu["seasonal_evidence"]["periods"] == []
         assert combined["sufficient_count"] == 1 and combined["joint_quiet_hours"] is None
         assert cpu["workload_pattern"] == "unknown" and cpu["evidence_status"] == "insufficient"
         assert "2 insufficient signals" in str(report["collection_notes"])

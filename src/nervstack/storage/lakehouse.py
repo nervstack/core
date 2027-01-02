@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 
 from nervstack.config import Settings, get_settings
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
+from nervstack.ml.seasonality import assess_seasonality, matches_projection, recorded_seasonality
 from nervstack.paths import (
     PathError,
     atomic_file,
@@ -31,9 +32,9 @@ from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.schemas import EvidenceStatus, MetricSeries, ResourceType, ScanReport, utc_now
 from nervstack.telemetry import (
     QUALITY_KEY,
+    SEASONAL_KEY,
     WORKLOAD_KEY,
     Signals,
-    assess_workload,
     metric_spec,
     recorded_quality,
     recorded_workload,
@@ -58,11 +59,19 @@ def _report_metadata(payload: str | None, include: bool, kind, started, days) ->
         metadata = {}
     quality = recorded_quality(metadata.pop(QUALITY_KEY, None), kind, started, days)
     combined = recorded_workload(metadata.pop(WORKLOAD_KEY, None), kind, started, days, quality)
-    for private in ("instance_tags", "is_orphaned", "workload_evidence", "telemetry_quality"):
+    seasonal = recorded_seasonality(metadata.pop(SEASONAL_KEY, None), quality, combined)
+    for private in (
+        "seasonal_evidence",
+        "instance_tags",
+        "is_orphaned",
+        "workload_evidence",
+        "telemetry_quality",
+    ):
         metadata.pop(private, None)
     return {
         "telemetry_quality": quality,
         "workload_evidence": combined,
+        "seasonal_evidence": seasonal,
         "metadata": metadata if include else None,
     }
 
@@ -665,9 +674,11 @@ class FinOpsLakehouse:
 
         def stored_metadata(finding):
             metadata = finding.metadata.copy()
+            metadata.pop("seasonal_evidence", None)
+            stored_seasonal = metadata.pop(SEASONAL_KEY, None)
             if QUALITY_KEY in metadata or WORKLOAD_KEY in metadata:
                 # Recompute from actual vectors. Drop stale projections independently.
-                evidence = assess_workload(
+                evidence, seasonal = assess_seasonality(
                     finding,
                     groups.get(finding.resource_id),
                     report.started_at,
@@ -675,10 +686,16 @@ class FinOpsLakehouse:
                 )
                 primary = evidence.primary.projection()
                 combined = evidence.projection()
-                if metadata.pop(QUALITY_KEY, None) == primary:
+                if matches_projection(metadata.pop(QUALITY_KEY, None), primary):
                     metadata[QUALITY_KEY] = primary
-                if metadata.pop(WORKLOAD_KEY, None) == combined and QUALITY_KEY in metadata:
+                if (
+                    matches_projection(metadata.pop(WORKLOAD_KEY, None), combined)
+                    and QUALITY_KEY in metadata
+                ):
                     metadata[WORKLOAD_KEY] = combined
+                    projection = seasonal.projection()
+                    if matches_projection(stored_seasonal, projection):
+                        metadata[SEASONAL_KEY] = projection
             return json.dumps(metadata, default=str, sort_keys=True)
 
         amounts = {f.resource_id: f.estimated_monthly_savings_usd for f in findings}

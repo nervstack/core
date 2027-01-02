@@ -141,6 +141,7 @@ def test_lakehouse_idempotent_upsert_and_verdict_join(
         assert by_id[zombie_id]["workload_pattern"] == "zombie"
         assert by_id[zombie_id]["recommended_action"] == "no_action"
         assert by_id[batch_id]["workload_pattern"] == "periodic_batch"
+        assert by_id[batch_id]["seasonal_evidence"]["state"] == "unverified"
         assert by_id[batch_id]["recommended_action"] == "no_action"
         assert all(row["estimated_monthly_savings_usd"] == 0 for row in offenders)
 

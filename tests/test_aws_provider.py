@@ -428,6 +428,8 @@ async def test_nested_quality_boundary(adapter, settings, monkeypatch):
         metadata={
             "_telemetry_quality": {"suitable": True},
             "_workload_evidence": {"sufficient": True},
+            "_seasonal_evidence": {"state": "observed_recurrence"},
+            "seasonal_evidence": {"state": "observed_recurrence"},
         }
     )
     inventory_stubs(monkeypatch, [row])
@@ -439,6 +441,8 @@ async def test_nested_quality_boundary(adapter, settings, monkeypatch):
     inputs = aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
     assert "_telemetry_quality" not in inputs.findings[0].metadata
     assert "_workload_evidence" not in inputs.findings[0].metadata
+    assert "_seasonal_evidence" not in inputs.findings[0].metadata
+    assert "seasonal_evidence" not in inputs.findings[0].metadata
     (obs,) = telemetry.items
     for change in (
         {"values": (True,) * 168},

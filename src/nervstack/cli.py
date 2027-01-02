@@ -32,6 +32,7 @@ from nervstack.config import Settings, get_settings
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.iac.terraform_patcher import TerraformPatchEngine, TerraformPreviewError
 from nervstack.ml.detector import WorkloadDetector
+from nervstack.ml.seasonality import describe_seasonality
 from nervstack.paths import PathError, directory, make_directory, regular_file, separate, writable
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.providers import aws as aws_provider
@@ -48,7 +49,14 @@ from nervstack.storage.lakehouse import (
     validate_partitions,
     validate_storage,
 )
-from nervstack.telemetry import QUALITY_KEY, WORKLOAD_KEY, MetricMap, describe, describe_workload
+from nervstack.telemetry import (
+    QUALITY_KEY,
+    SEASONAL_KEY,
+    WORKLOAD_KEY,
+    MetricMap,
+    describe,
+    describe_workload,
+)
 
 app = typer.Typer(
     name="nervstack",
@@ -483,6 +491,7 @@ def scan(
         console.print(
             f"{finding.name or finding.resource_id} [{verdict.evidence_status.value}] "
             f"{verdict.rationale} {describe_workload(finding.metadata[WORKLOAD_KEY])} "
+            f"{describe_seasonality(finding.metadata[SEASONAL_KEY])} "
             f"Primary {describe(finding.metadata[QUALITY_KEY])}",
             markup=False,
             highlight=False,
@@ -606,6 +615,7 @@ def report(
         console.print(
             f"{row['name'] or row['resource_id']} [{row['evidence_status']}] {row['rationale']} "
             f"{describe_workload(row['workload_evidence'])} "
+            f"{describe_seasonality(row['seasonal_evidence'])} "
             f"Primary {describe(row['telemetry_quality'])} (stored)",
             markup=False,
             highlight=False,

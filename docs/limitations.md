@@ -21,6 +21,19 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
   operator-controlled and unauthenticated. Never use historical quality to
   authorize a proposal. Retained points can include rejected finite readings
   and only one value per timestamp. Consult the reason before interpreting them.
+- **Seasonality.** A valid seven-day series supports daily assessment
+  but leaves weekly behavior unresolved. Two matching weeks suggest
+  possible recurrence. Observed weekly recurrence requires three complete
+  weeks. These cycle counts, activity thresholds and 80% overlap rules
+  are engineering heuristics without calibration on representative
+  customer workloads. UTC masks can miss drifting phases, local clock
+  changes and exceptional activity. Daily precedence can hide additional
+  weekly structure. Longer periods are outside scope. Matching fractions
+  describe past overlap. Neither those fractions nor fitted or constant CPU
+  diagnostics predict safe future intervals. Quiet hours and absence of
+  recurrence cannot justify scheduling, remediation or savings.
+  Missing or invalid seasonal history stays unverified even when an older
+  report labels a workload periodic.
 - **Recovery.** All EBS snapshots are protected. Age and an available source
   volume cannot establish retention expiry, backup ownership, AMI references,
   recovery requirements or cross-account dependencies. Snapshot cost uses

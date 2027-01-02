@@ -23,12 +23,13 @@ from botocore.exceptions import ClientError
 from nervstack.config import Settings
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
 from nervstack.ml.detector import WorkloadDetector
+from nervstack.ml.seasonality import SeasonalState, assess_seasonality
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
 from nervstack.scanners import cloudwatch
 from nervstack.scanners.base import AsyncScanRunner
 from nervstack.schemas import ResourceFinding, ScanReport
 from nervstack.storage.lakehouse import FinOpsLakehouse
-from nervstack.telemetry import assess_workload, metric_specs
+from nervstack.telemetry import metric_specs
 
 END = datetime(2026, 10, 1, tzinfo=UTC)
 HOURS = 720
@@ -196,12 +197,13 @@ def run(size, unique=False, dense=False):
             series = asyncio.run(collect(rows, settings, provider))
         points = sum(len(s.values) for group in series.values() for s in group.values())
         planned = sum(len(metric_specs(f.resource_type)) for f in rows)
-        with measure("evidence_only"):
-            invalid = sum(
-                not assess_workload(f, series[f.resource_id], END, 30).sufficient
+        with measure("seasonal_including_quality"):
+            seasonal = Counter(
+                assess_seasonality(f, series[f.resource_id], END, 30)[1].state
                 for f in rows
                 if f.resource_id in series
             )
+            invalid = seasonal[SeasonalState.INSUFFICIENT]
         with measure("classification_including_evidence"):
             findings, verdicts = WorkloadDetector().analyze_findings(
                 rows, series, observation_time=END, lookback_days=30
@@ -240,6 +242,8 @@ def run(size, unique=False, dense=False):
             len(rows) == counts["findings"] == counts["verdicts"] == size
             and counts["metrics"] == points == planned * HOURS
             and invalid == metered // 5
+            and seasonal[SeasonalState.OBSERVED] == metered // 5
+            and not seasonal[SeasonalState.POSSIBLE]
             and evidence["observed"] == metered - invalid
             and len(proposals) == evidence["eligible"] == expected
             and report.total_potential_savings_usd
@@ -272,6 +276,8 @@ def run(size, unique=False, dense=False):
         peak_calls=provider.peak,
         workers=4,
         evidence=evidence,
+        observed_recurrence=seasonal[SeasonalState.OBSERVED],
+        possible_recurrence=seasonal[SeasonalState.POSSIBLE],
         proposals=expected,
         savings=report.total_potential_savings_usd,
         duckdb_bytes=db,

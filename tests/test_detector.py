@@ -79,7 +79,9 @@ def test_detector_end_to_end_moto_separates_zombies_from_sunday_batch() -> None:
 
     # Periodic batch worker must NEVER be marked for termination
     batch_verdict = verdicts[seeded.batch_instance_id]  # type: ignore[attr-defined]
-    assert batch_verdict.workload_pattern == WorkloadPattern.PERIODIC_BATCH
+    assert batch_verdict.workload_pattern == WorkloadPattern.HEALTHY
+    assert "Possible weekly recurrence on CPUUtilization" in batch_verdict.rationale
+    assert batch_verdict.confidence_score == 0
     assert batch_verdict.recommended_action == ActionType.NO_ACTION
     assert batch_verdict.weekly_autocorr >= 0.90
 

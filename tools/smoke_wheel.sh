@@ -22,6 +22,8 @@ from pathlib import Path
 import nervstack
 from nervstack.api.server import app, dashboard, script, stylesheet
 from nervstack.demo import SAMPLE_INFRA
+from nervstack.ml import seasonality
+assert Path(seasonality.__file__).is_relative_to(sys.prefix)
 assert Path(nervstack.__file__).is_relative_to(sys.prefix)
 assert app.version == nervstack.__version__
 assert all(find_spec(n) is None for n in ("ruff", "pytest", "twine", "pip_audit", "hatchling", "setuptools"))
@@ -50,6 +52,8 @@ assert trend["account_mode"] == "demo" and trend["total_monthly_spend_usd"] == 1
 assert trend["total_potential_savings_usd"] == 0 and trend["telemetry_gaps"] == 0
 evidence = [r["workload_evidence"] for r in report["top_offenders"]]
 assert sum(e["sufficient_count"] for e in evidence) == 17
+assert sum(r["seasonal_evidence"]["state"] == "possible_recurrence"
+           for r in report["top_offenders"]) == 1
 assert any(e["activity_signals"] == ["ReadIOPS"] for e in evidence)
 assert Counter(r["evidence_status"] for r in report["top_offenders"]) == {
     "observed": 4, "protected": 3, "insufficient": 3,

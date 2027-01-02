@@ -396,6 +396,11 @@ def test_bad_secondary_blocks_models_and_joint_observations(bad):
     evidence = assess_workload(row, signals, END, 7)
     assert not evidence.sufficient and evidence.quiet_hours is None
     assert evidence.projection()["sufficient_count"] == 2
+    rows, _ = detector.analyze_findings(
+        [row], {row.resource_id: signals}, observation_time=END, lookback_days=7
+    )
+    seasonal = rows[0].metadata["_seasonal_evidence"]
+    assert seasonal["state"] == "insufficient_evidence" and seasonal["periods"] == []
     verdict = detector.classify_resource(row, signals, observation_time=END, lookback_days=7)
     assert verdict.workload_pattern == "unknown" and verdict.recommended_action == "no_action"
 

@@ -33,7 +33,11 @@ const statuses = {
   unverified: ["Unverified", "This finding lacks verified evidence for a change."],
 };
 const statusOf = (row) => Object.hasOwn(statuses, row.evidence_status) ? row.evidence_status : "unverified";
-const pattern = (row) => Object.hasOwn(patterns, row.workload_pattern) ? patterns[row.workload_pattern] : "Unknown";
+function pattern(row) {
+  if (row.seasonal_evidence?.state === "observed_recurrence") return "Observed recurrence";
+  if (row.seasonal_evidence?.state === "possible_recurrence") return "Possible recurrence";
+  return Object.hasOwn(patterns, row.workload_pattern) ? patterns[row.workload_pattern] : "Unknown";
+}
 const typeOf = (row) => Object.hasOwn(types, row.resource_type) ? types[row.resource_type] : ["Unknown", "box"];
 const nameOf = (row) => row.name || row.resource_id;
 const action = (row) => row.recommended_action === "upgrade_gp3" ? "Review gp2 to gp3" : "No change proposed";
@@ -680,6 +684,36 @@ function telemetrySummary(row) {
     " of " + evidence.required_count + " sufficient · " + evidence.explanation;
 }
 
+function seasonalDetails(content, evidence) {
+  if (evidence?.state === "not_applicable") return;
+  content.append(element("h3", "Seasonal evidence"));
+  if (!evidence || evidence.state === "unverified") {
+    content.append(element("p", "Seasonal history unverified. Earlier workload labels may use different criteria."));
+    return;
+  }
+  if (evidence.state === "insufficient_evidence") {
+    content.append(element("p", "Insufficient telemetry to assess recurrence."));
+    return;
+  }
+  for (const period of evidence.periods) {
+    const label = period.period === "daily" ? "Daily" : "Weekly";
+    const state = period.state === "insufficient_history" ? "insufficient seasonal history"
+      : period.state.replaceAll("_", " ");
+    content.append(element("p", label + " · " + state + " · " + period.complete_cycles +
+      " complete cycles, " + period.minimum_cycles + " required"));
+    for (const signal of period.signals) {
+      if (signal.reason === "daily_harmonic_suppressed") {
+        content.append(element("p", signal.metric_name + " counted as daily only."));
+      } else if (period.recurring_metrics.includes(signal.metric_name)) {
+        content.append(element("p", signal.metric_name + " · " + signal.matching_cycles +
+          " cycles matched · Final cycle shared " + signal.holdout_overlap + " active hours with the " +
+          signal.candidate_phases + "-hour template."));
+      }
+    }
+  }
+  content.append(element("p", "Past matches cannot establish future demand or safe shutdown times."));
+}
+
 function workloadDetails(row) {
   const evidence = row.workload_evidence;
   const content = element("div");
@@ -690,6 +724,7 @@ function workloadDetails(row) {
   if (Number.isInteger(evidence?.joint_quiet_hours)) {
     content.append(element("p", "Joint quiet hours · " + evidence.joint_quiet_hours));
   }
+  seasonalDetails(content, row.seasonal_evidence);
   return content;
 }
 

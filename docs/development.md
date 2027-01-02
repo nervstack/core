@@ -78,7 +78,12 @@ and review these settings.
   metric_name=None)` defaults to that primary, even for older databases.
   CLI JSON and API ranked findings add `workload_evidence` from reserved
   version 1 `_workload_evidence` metadata. Absent or inconsistent summaries
-  stay unverified. Both reserved keys are removed from public metadata.
+  stay unverified. The separate version 1 `_seasonal_evidence` summary
+  supplies public `seasonal_evidence` for each ranked finding. All three
+  reserved keys are removed from public metadata. Never upgrade a legacy
+  `periodic_batch` label from stored points. For a new signal, test
+  [recurrence](architecture.md#seasonal-evidence) with aligned synthetic
+  series in `tests/test_seasonality.py` and check the history round trip.
   `report --json` includes a `cost_scope` explanation. Existing spend fields
   retain their names and sum modeled finding costs within each scan or group.
 - **Overrides and exports.** CLI `--data-dir` or `NERVSTACK_DATA_DIR` selects
@@ -179,6 +184,8 @@ Also audit any additional packages already present in a reused environment.
 The default two-region example seeds
 14 days of metrics across 17 series (5,712 measurements). The resource
 names and workload patterns are synthetic. A longer window leaves gaps.
+The Sunday worker should show two matching weekly CPU cycles and possible
+recurrence. Test three or more weeks with direct synthetic series.
 Timestamps, scan IDs and Moto-generated identifiers vary. The default scan
 should report ten resources, three protected findings, three with insufficient
 evidence and four observations. Expect zero proposals and $0.00 actionable savings.
@@ -319,7 +326,8 @@ AWS latency, inventory enumeration or HTTP overhead.
 
 JSON reports process CPU time, wall time, peak RSS in KiB, first and
 repeated report queries, storage bytes and safety checks. Total includes
-an extra evidence-only pass. Classification always revalidates every
+a separate seasonal assessment including telemetry validation. The report
+counts resources with observed and possible recurrence. Classification revalidates every
 series. Default traces repeat, so identical vectors benefit from per-scan
 feature reuse. `--unique` varies CPU signals per resource. Compare both
 before extrapolating. A dense group of five resources produces 17 series.

@@ -90,6 +90,7 @@ only-include = [
     "src/nervstack/iac/terraform_patcher.py",
     "src/nervstack/ml/__init__.py",
     "src/nervstack/ml/detector.py",
+    "src/nervstack/ml/seasonality.py",
     "src/nervstack/paths.py",
     "src/nervstack/policy.py",
     "src/nervstack/providers/__init__.py",
