@@ -20,6 +20,9 @@ import sys
 from importlib.util import find_spec
 from pathlib import Path
 import nervstack
+from nervstack import dependencies
+from nervstack.providers import relationships
+assert all(Path(m.__file__).is_relative_to(sys.prefix) for m in (dependencies, relationships))
 from nervstack.api.server import app, dashboard, script, stylesheet
 from nervstack.demo import SAMPLE_INFRA
 from nervstack.ml import seasonality
@@ -40,6 +43,7 @@ nervstack scan --demo --output-dir bundle
 python -m pip install --upgrade --force-reinstall --no-deps "${wheel[0]}"
 python -m pip check
 nervstack report --json > report.json
+nervstack report --graph > graph.json
 nervstack patch --demo
 python - <<'PY'
 import json
@@ -48,6 +52,11 @@ from pathlib import Path
 from nervstack.demo import SAMPLE_INFRA
 report = json.loads(Path("report.json").read_text())
 trend, = report["scan_trend"]
+graph = json.loads(Path("graph.json").read_text())
+assert graph["version"] == "1" and graph["scan_id"] == trend["scan_id"]
+assert report["dependencies"]["observed"] == len(graph["edges"]) > 0
+assert sum(n["finding"] for n in graph["nodes"]) == 10
+assert report["dependencies"]["unresolved"] == 2
 assert trend["account_mode"] == "demo" and trend["total_monthly_spend_usd"] == 1260.99
 assert trend["total_potential_savings_usd"] == 0 and trend["telemetry_gaps"] == 0
 evidence = [r["workload_evidence"] for r in report["top_offenders"]]

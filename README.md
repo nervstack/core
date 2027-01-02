@@ -160,6 +160,18 @@ The CLI and FastAPI dashboard share a [scan pipeline](docs/architecture.md).
    AWS histories are separated by account. Reopening a report never
    refreshes AWS evidence.
 
+### Dependency evidence
+
+Open **Dependencies** in a finding or inspect `dependencies` in
+`nervstack report --json`. For the complete local snapshot of a demo scan,
+run `nervstack report --demo --graph`. Add `--scan-id ID` to select a saved
+scan. The graph JSON contains scoped identifiers. Keep it private.
+
+The [graph](docs/architecture.md#dependency-graph) records observed attachments,
+network context, replication, cluster membership and load balancer registrations.
+Referenced resources can be outside inventory. Context adds no cost or change
+authority. Other dependencies may exist even when no links appear.
+
 ### Terraform previews
 
 The only supported change is a [gp2-to-gp3 data volume review](docs/architecture.md#from-observations-to-recommendations).

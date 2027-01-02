@@ -20,6 +20,7 @@
 !src/nervstack/demo/__init__.py
 !src/nervstack/demo/sample_infra/main.tf
 !src/nervstack/demo/seed_moto.py
+!src/nervstack/dependencies.py
 !src/nervstack/iac/__init__.py
 !src/nervstack/iac/terraform_patcher.py
 !src/nervstack/ml/__init__.py
@@ -31,6 +32,7 @@
 !src/nervstack/providers/aws.py
 !src/nervstack/providers/base.py
 !src/nervstack/providers/contracts.py
+!src/nervstack/providers/relationships.py
 !src/nervstack/scanners/__init__.py
 !src/nervstack/scanners/base.py
 !src/nervstack/scanners/cloudwatch.py

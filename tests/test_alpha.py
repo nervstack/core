@@ -214,6 +214,9 @@ def test_explicit_authorization_and_one_submission(guided, provider, monkeypatch
     detail = guided.get(HISTORY + "/" + data["scan_id"]).json()
     assert detail["historical"] and not detail["provider_evidence_refreshed"]
     assert detail["lookback_days"] == 9 and provider.calls == calls
+    assert detail["dependencies"] == data["dependencies"]
+    assert data["dependencies"]["discovered"] == 3
+    assert all("node_id" in row["dependencies"] for row in detail["offenders"])
     result = CliRunner().invoke(cli.app, ["report", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["scan_trend"][0]["scan_id"] == data["scan_id"]

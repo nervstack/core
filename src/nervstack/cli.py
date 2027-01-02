@@ -25,7 +25,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from nervstack import __version__
+from nervstack import __version__, dependencies
 from nervstack import aws_runtime as aws
 from nervstack.aws_runtime import AWSReadOnlyViolation, AWSScanInProgress
 from nervstack.config import Settings, get_settings
@@ -350,7 +350,9 @@ async def _execute_scan(
     )
 
     with FinOpsLakehouse(settings=settings) as lake:
-        lake.ingest_report(report, metrics, policy=policy)
+        lake.ingest_report(report, metrics, policy=policy, dependencies=inputs.dependencies)
+        graph = lake.get_dependency_graph(scan_id)
+        report.dependencies = graph.summary() if graph else dependencies.unknown()
         lake.export_parquet_lake(scan_id)
     if managed:
         remember_report(base, account)
@@ -483,6 +485,7 @@ def scan(
         )
 
     console.print(table)
+    _show_dependencies(report.dependencies)
     if report.inventory_complete is False:
         typer.echo("Partial inventory. Modeled totals may be incomplete.")
     for note in report.collection_notes:
@@ -508,6 +511,19 @@ def scan(
     typer.echo(_COST_SCOPE)
 
 
+def _show_dependencies(summary):
+    message = "Dependency evidence " + summary.get("state", "unverified")
+    if "observed" in summary:
+        message += (
+            f" · {summary['discovered']} discovered · {summary['referenced']} referenced"
+            f" · {summary['observed']} observed relationships"
+            f" · {summary['unresolved']} unresolved"
+        )
+    typer.echo(message + ". Other dependencies may exist.")
+    if summary.get("limitations"):
+        typer.echo("Collection limitations include " + ", ".join(summary["limitations"]))
+
+
 @app.command()
 def report(
     account: Annotated[
@@ -530,6 +546,9 @@ def report(
         bool,
         typer.Option("--json", help="Emit structured JSON output instead of Rich tables."),
     ] = False,
+    graph: Annotated[
+        bool, typer.Option("--graph", help="Print the local dependency snapshot as JSON.")
+    ] = False,
 ) -> None:
     """Show modeled costs of scan findings, evidence and reviewable savings estimates."""
     settings = _build_settings(data_dir=data_dir)
@@ -543,15 +562,25 @@ def report(
             settings.demo_mode = selection == "demo"
             if not settings.duckdb_path.exists():
                 raise PathError("No report saved here. Run an analysis or select another account.")
-            if not as_json:
+            if not as_json and not graph:
                 typer.echo(f"Stored results · {selection} · {settings.data_dir}")
         with FinOpsLakehouse(settings=settings, read_only=True, legacy_cli=not managed) as lake:
             by_service = lake.get_waste_summary_by_service(scan_id=scan_id)
-            offenders = lake.get_top_offenders(scan_id=scan_id, limit=limit)
             trend = lake.get_scan_trend(limit=15)
             selected = lake.get_scan_trend(limit=1, scan_id=scan_id) if scan_id else trend[-1:]
             if scan_id and not selected:
                 raise PathError("No matching scan. Check the selected account and scan ID.")
+            if graph:
+                result = lake.get_dependency_graph(scan_id)
+                typer.echo(
+                    result.snapshot.model_dump_json(exclude_defaults=True)
+                    if result
+                    else json.dumps(dependencies.unknown())
+                )
+                return
+            investigation = lake.get_investigation(scan_id, limit)
+            offenders = investigation["offenders"]
+            summary = investigation["dependencies"]
     except PathError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
@@ -564,6 +593,7 @@ def report(
             "cost_scope": _COST_SCOPE,
             "waste_by_service": by_service,
             "top_offenders": offenders,
+            "dependencies": summary,
             "scan_trend": trend,
             "selected_scan": selected[0] if selected else None,
         }
@@ -571,6 +601,7 @@ def report(
         return
 
     if selected:
+        _show_dependencies(summary)
         record = selected[0]
         typer.echo(f"Stored {record['account_mode']} evidence from {record['started_at']}")
         if record["inventory_complete"] is False:

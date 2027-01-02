@@ -246,6 +246,7 @@ class ScanReport(StrictSchema):
     lookback_days: int | None = Field(default=None, ge=7, le=90)
     inventory_complete: bool | None = None
     telemetry_gaps: int | None = Field(default=None, ge=0)
+    dependencies: dict[str, Any] = Field(default_factory=dict)
     collection_notes: list[str] = Field(default_factory=list)
 
     @computed_field

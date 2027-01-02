@@ -15,6 +15,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nervstack import dependencies as dep
 from nervstack.config import Settings, get_settings
 from nervstack.iac.terraform_patcher import TerraformPatchEngine
 from nervstack.ml.seasonality import assess_seasonality, matches_projection, recorded_seasonality
@@ -29,6 +30,7 @@ from nervstack.paths import (
     writable,
 )
 from nervstack.policy import NervStackPolicy, enforce_policy_guardrails
+from nervstack.providers import relationships
 from nervstack.schemas import EvidenceStatus, MetricSeries, ResourceType, ScanReport, utc_now
 from nervstack.telemetry import (
     QUALITY_KEY,
@@ -61,8 +63,12 @@ def _report_metadata(payload: str | None, include: bool, kind, started, days) ->
     combined = recorded_workload(metadata.pop(WORKLOAD_KEY, None), kind, started, days, quality)
     seasonal = recorded_seasonality(metadata.pop(SEASONAL_KEY, None), quality, combined)
     for private in (
+        *dep.RESERVED_KEYS,
         "seasonal_evidence",
         "instance_tags",
+        "read_replicas",
+        "replica_clusters",
+        "replica_source",
         "is_orphaned",
         "workload_evidence",
         "telemetry_quality",
@@ -376,6 +382,7 @@ class FinOpsLakehouse:
         }
         if not expected.items() <= dict(keys).items():
             raise PathError("Incompatible report database.")
+        self._check_dependencies()
         if self._has_context():
             context = self._conn.table("scan_context")
             if (
@@ -413,6 +420,31 @@ class FinOpsLakehouse:
         types = dict(zip(patches.columns, map(str, patches.types), strict=True))
         if types.get("action_type") != "VARCHAR" or types.get("monthly_savings_usd") != "DOUBLE":
             raise PathError("Incompatible proposal data.")
+
+    def _check_dependencies(self) -> None:
+        self._has_graph = False
+        if self._conn.execute("""
+            SELECT 1 FROM duckdb_views() WHERE schema_name='main'
+            AND lower(view_name)='scan_dependencies'
+        """).fetchone():
+            raise PathError("Invalid dependency table.")
+        columns = self._conn.execute("""
+            SELECT table_name,column_name,data_type,is_nullable FROM duckdb_columns()
+            WHERE schema_name='main' AND lower(table_name)='scan_dependencies'
+            ORDER BY column_index
+        """).fetchall()
+        if not columns:
+            return
+        key = self._conn.execute("""
+            SELECT constraint_column_names FROM duckdb_constraints()
+            WHERE schema_name='main' AND table_name='scan_dependencies'
+            AND constraint_type='PRIMARY KEY'
+        """).fetchall()
+        if columns != [
+            ("scan_dependencies", name, "VARCHAR", False) for name in ("scan_id", "snapshot_json")
+        ] or key != [(["scan_id"],)]:
+            raise PathError("Invalid dependency table.")
+        self._has_graph = True
 
     def initialize_schema(self) -> None:
         """Create idempotent analytical tables if they do not exist."""
@@ -520,6 +552,12 @@ class FinOpsLakehouse:
                 inventory_complete BOOLEAN, telemetry_gaps INTEGER, warnings_json VARCHAR
             )
         """)
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS scan_dependencies (
+                scan_id VARCHAR PRIMARY KEY, snapshot_json VARCHAR NOT NULL
+            )
+        """)
+        self._check_dependencies()
         self._review_views()
 
     def _review_views(self, *, legacy_cli: bool = False) -> None:
@@ -597,6 +635,7 @@ class FinOpsLakehouse:
         metrics_map: Mapping[str, Signals] | None = None,
         *,
         policy: NervStackPolicy | None = None,
+        dependencies: relationships.Inputs | None = None,
     ) -> dict[str, int]:
         """Atomically ingest a ScanReport and aligned telemetry series via PyArrow."""
         scan_id = _validate_scan_id(report.scan_id)
@@ -674,6 +713,8 @@ class FinOpsLakehouse:
 
         def stored_metadata(finding):
             metadata = finding.metadata.copy()
+            for key in dep.RESERVED_KEYS:
+                metadata.pop(key, None)
             metadata.pop("seasonal_evidence", None)
             stored_seasonal = metadata.pop(SEASONAL_KEY, None)
             if QUALITY_KEY in metadata or WORKLOAD_KEY in metadata:
@@ -780,6 +821,30 @@ class FinOpsLakehouse:
                     "scan_context",
                 ):
                     self._conn.execute(f"DELETE FROM {table} WHERE scan_id = ?", [scan_id])  # noqa: S608
+            self._conn.execute("DELETE FROM scan_dependencies WHERE scan_id = ?", [scan_id])
+            if dependencies is not None:
+                if type(dependencies) is not relationships.Inputs:
+                    raise ValueError("Expected AWS relationship observations.")
+                snapshot = dependencies.build(scan_id, report.completed_at, report.lookback_days)
+                if (
+                    snapshot.started_at != report.started_at
+                    or snapshot.inventory_complete is not report.inventory_complete
+                ):
+                    raise ValueError("Dependency input does not match scan.")
+                relationships.validate_snapshot(
+                    snapshot,
+                    [
+                        (f.resource_id, f.resource_type.value, f.region, f.cloud_provider)
+                        for f in findings
+                    ],
+                    owner,
+                    report.account_mode,
+                    report.regions,
+                )
+                payload = snapshot.model_dump_json(exclude_defaults=True)
+                if len(payload.encode()) > dep.MAX_BYTES:
+                    raise ValueError("Dependency snapshot exceeds size limit.")
+                self._conn.execute("INSERT INTO scan_dependencies VALUES (?,?)", [scan_id, payload])
             self._insert_arrow("scans", scans_table)
             if report.lookback_days is not None:
                 self._conn.execute(
@@ -965,10 +1030,82 @@ class FinOpsLakehouse:
             for row in rows
         ]
 
+    def get_dependency_graph(self, scan_id: str | None = None) -> dep.Graph | None:
+        """Return validated local history only. Never reconstruct it from old metadata."""
+        target = self._resolve_target_scan_id(scan_id)
+        if not target or not self._has_graph or not self._has_context():
+            return None
+        row = self._conn.execute(
+            """
+            SELECT snapshot_json,account_mode,started_at,completed_at,lookback_days,
+                   inventory_complete,regions_json
+            FROM scan_dependencies JOIN scans USING(scan_id) JOIN scan_context USING(scan_id)
+            WHERE scan_id=? AND strlen(snapshot_json)<=?
+        """,
+            [target, dep.MAX_BYTES],
+        ).fetchone()
+        if not row:
+            return None
+        payload, mode, started, completed, days, complete, regions = row
+        try:
+            snapshot = dep.Snapshot.model_validate_json(payload)
+            # Exact canonical encoding also rejects duplicate keys and coercions.
+            if snapshot.model_dump_json(exclude_defaults=True) != payload or (
+                snapshot.scan_id,
+                snapshot.started_at,
+                snapshot.completed_at,
+                snapshot.lookback_days,
+                snapshot.inventory_complete,
+            ) != (target, started, completed, days, complete):
+                return None
+            inventory = self._conn.execute(
+                """
+                SELECT resource_id,resource_type,region,cloud_provider
+                FROM findings WHERE scan_id=? LIMIT ?
+            """,
+                [target, dep.MAX_NODES + 1],
+            ).fetchall()
+            owner = self.settings._storage_owner
+            if (
+                owner is None
+                and self._conn.execute("""
+                SELECT 1 FROM duckdb_tables()
+                WHERE schema_name='main' AND table_name='managed_owner'
+            """).fetchone()
+            ):
+                if self._conn.execute("SELECT owner_id FROM managed_owner LIMIT 2").fetchall() != [
+                    (snapshot.scope.authority,)
+                ]:
+                    return None
+            relationships.validate_snapshot(
+                snapshot,
+                inventory,
+                owner,
+                mode,
+                _report_strings(regions, 32, 32),
+            )
+            return dep.Graph(snapshot)
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError, duckdb.Error):
+            return None
+
+    def get_investigation(self, scan_id: str | None, limit: int) -> dict:
+        target = self._resolve_target_scan_id(scan_id)
+        graph = self.get_dependency_graph(target)
+        return {
+            "dependencies": graph.summary() if graph else dep.unknown(),
+            "offenders": self._ranked(target, limit, graph),
+        }
+
     def get_top_offenders(
+        self, scan_id: str | None = None, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        return self.get_investigation(scan_id, limit)["offenders"]
+
+    def _ranked(
         self,
-        scan_id: str | None = None,
-        limit: int = 10,
+        scan_id: str | None,
+        limit: int,
+        graph: dep.Graph | None,
     ) -> list[dict[str, Any]]:
         """Return highest-cost resources joined with ML workload verdicts."""
         target_id = self._resolve_target_scan_id(scan_id)
@@ -1021,6 +1158,7 @@ class FinOpsLakehouse:
                 "evidence_status": str(row[11]),
                 "rationale": str(row[12]),
                 "state": str(row[13]),
+                "dependencies": graph.detail(row[0]) if graph else dep.unknown(),
                 **_report_metadata(
                     row[14],
                     self._include_metadata,
@@ -1170,7 +1308,7 @@ class FinOpsLakehouse:
             "evidence_counts": counts,
             "patch_count": patches[0],
             "waste_by_service": self.get_waste_summary_by_service(target),
-            "offenders": self.get_top_offenders(target, limit),
+            **self.get_investigation(target, limit),
         }
 
     def get_patches_for_scan(self, scan_id: str | None = None) -> list[dict[str, Any]]:

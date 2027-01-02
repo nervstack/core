@@ -26,7 +26,9 @@ class RDSScanner(BaseScanner):
 
     def _fetch_db_instances(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
-        instances = paginate_sync(client, "describe_db_instances", "DBInstances")
+        instances = paginate_sync(
+            client, "describe_db_instances", "DBInstances", capture=self.capture
+        )
 
         for db in instances:
             status: str = db.get("DBInstanceStatus", "unknown")
@@ -34,6 +36,8 @@ class RDSScanner(BaseScanner):
                 continue
 
             db_id: str = db["DBInstanceIdentifier"]
+            if self.capture:
+                self.capture.observe("rds_instance", region, db_id, db)
             db_class: str = db.get("DBInstanceClass", "unknown")
             engine: str = db.get("Engine", "unknown")
             allocated_gb: int = int(db.get("AllocatedStorage", 0))

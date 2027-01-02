@@ -320,6 +320,13 @@ def test_scan_lifecycle_and_cached_preview(token: str, monkeypatch: pytest.Monke
         assert detail["patches"] == [] and len(detail["offenders"]) == 1
         rows = client.get(f"{SCANS}/{scan_id}").json()["offenders"]
         assert rows == data["offenders"]
+        assert detail["dependencies"] == data["dependencies"]
+        assert data["dependencies"]["state"] == "partial"
+        assert data["dependencies"]["discovered"] > len(rows)
+        assert data["dependencies"]["unresolved"] == 2
+        assert all("node_id" in row["dependencies"] for row in rows)
+        assert any(row["dependencies"]["direct"] for row in rows)
+        assert "nodes" not in data and "edges" not in data
         assert data["telemetry_gaps"] == 0
         evidence = [r["workload_evidence"] for r in rows]
         assert sum(e["sufficient_count"] for e in evidence) == 17
@@ -622,6 +629,39 @@ def test_dashboard_browser(cached_volume, token):
         page.press("#rows button", "Enter")
         assert "Eligible for review" in page.inner_text("dialog")
         assert "Telemetry not applicable" in page.inner_text("dialog")
+        assert "Dependency history unverified" in page.inner_text("dialog")
+        context = dict(
+            state="partial",
+            incoming=0,
+            outgoing=0,
+            direct=[],
+            registrations=[],
+            unresolved=1,
+            limitations=["<b>literal</b>"],
+        )
+        inspect = "d => investigate({...current.offenders[0], dependencies:d})"
+        page.evaluate(inspect, context)
+        assert "No relationships observed in this collection." in page.inner_text("dialog")
+        assert "<b>literal</b>" in page.inner_text("dialog")
+        assert not page.locator("dialog b").count()
+        page.evaluate(
+            inspect,
+            context
+            | dict(
+                incoming=1,
+                direct=[
+                    dict(
+                        direction="incoming",
+                        relation="attached_volume",
+                        node_id="opaque",
+                        kind="ec2_instance",
+                        resolution="referenced",
+                    )
+                ],
+            ),
+        )
+        assert "attached volume" in page.inner_text("dialog")
+        assert "referenced, undiscovered" in page.inner_text("dialog")
         from nervstack.ml.seasonality import assess_seasonality
         from tests.test_multi_metric import END, RDS, group, resource
 
@@ -924,6 +964,7 @@ def test_stored_reports_read_only(stored_reports, token, monkeypatch):
         assert data["inventory_complete"] is data["lookback_days"] is None
         assert "warnings" not in data and "fixture-only" not in response.text
         assert data["finding_count"] == len(data["offenders"]) == 3
+        assert data["dependencies"]["state"] == "unverified"
         assert all(r["telemetry_quality"]["state"] == "unverified" for r in data["offenders"])
         assert data["total_monthly_spend_usd"] == 5
         assert data["evidence_counts"] == {
@@ -1262,3 +1303,23 @@ def test_external_multi_metric_history(stored_reports, token):
         assert data["telemetry_gaps"] == 0
         assert stored["metadata"] is None and stored["recommended_action"] == "no_action"
         assert client.post(PREVIEW, json={"scan_id": "external", "demo": False}).status_code == 403
+
+
+def test_external_dependency_projection(stored_reports, token):
+    from tests.test_dependencies import LIVE as scope
+    from tests.test_dependencies import ROOT, inputs, instance, report
+
+    data = inputs(instance(("/dev/xvda", ROOT)))
+    scan = report(data)
+    with FinOpsLakehouse(stored_reports) as lake:
+        lake.ingest_report(scan, dependencies=data)
+    with client_for(token) as client:
+        response = client.get(LIVE + "/scans/saved")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["dependencies"]["observed"] == 4
+        (row,) = payload["offenders"]
+        assert row["metadata"] is None and row["dependencies"]["outgoing"] == 3
+        assert ROOT not in response.text and scope.authority not in response.text
+        assert "/dev/xvda" not in response.text and "forged" not in response.text
+        assert client.post(PREVIEW, json={"scan_id": "saved", "demo": False}).status_code == 403

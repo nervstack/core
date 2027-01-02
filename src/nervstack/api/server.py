@@ -386,7 +386,7 @@ async def create_scan(req: ScanRequest, local: Local) -> dict[str, Any]:
     _preview_report(local, report, req.export)
     with FinOpsLakehouse(settings=settings) as lake:
         by_service = lake.get_waste_summary_by_service(scan_id=report.scan_id)
-        offenders = lake.get_top_offenders(scan_id=report.scan_id, limit=50)
+        investigation = lake.get_investigation(report.scan_id, 50)
     local.remember(req.demo, report)
     return {
         "scan_id": report.scan_id,
@@ -394,7 +394,7 @@ async def create_scan(req: ScanRequest, local: Local) -> dict[str, Any]:
         "total_monthly_spend_usd": report.total_monthly_spend_usd,
         "total_potential_savings_usd": report.total_potential_savings_usd,
         "waste_by_service": by_service,
-        "offenders": offenders,
+        **investigation,
         "telemetry_gaps": report.telemetry_gaps,
         "collection_notes": report.collection_notes,
         "incomplete_inventory": [
@@ -433,7 +433,7 @@ async def get_scan_detail(
             "historical": True,
             "provider_evidence_refreshed": False,
             "waste_by_service": lake.get_waste_summary_by_service(scan_id),
-            "offenders": lake.get_top_offenders(scan_id, limit),
+            **lake.get_investigation(scan_id, limit),
             "patches": lake.get_patches_for_scan(scan_id),
         }
 

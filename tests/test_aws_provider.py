@@ -1,5 +1,6 @@
 """AWS collection, validated compatibility and publication through both entry points."""
 
+import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -351,6 +352,15 @@ def test_cli_contract_round_trip_and_history(monkeypatch, tmp_path):
     assert seen == [(VERSION, VERSION)]
     assert "Combined telemetry sufficient" in result.output
     assert "NetworkIn" in result.output
+    assert "Dependency evidence partial" in result.output
+    cmd = ["report", "--data-dir", "."]
+    snapshot = json.loads(CliRunner().invoke(cli.app, [*cmd, "--graph"]).stdout)
+    public = json.loads(CliRunner().invoke(cli.app, [*cmd, "--json", "--limit", "1"]).stdout)
+    assert len(public["top_offenders"]) == 1
+    assert public["dependencies"]["observed"] == len(snapshot["edges"])
+    assert sum(n["finding"] for n in snapshot["nodes"]) == 10
+    assert sum(e["relation"] == "attached_volume" for e in snapshot["edges"]) == 3
+    assert any(e["relation"] == "in_subnet" for e in snapshot["edges"])
     with FinOpsLakehouse(Settings(data_dir=tmp_path), read_only=True) as lake:
         (report,) = lake.get_scan_trend()
         assert report["total_monthly_spend_usd"] == 1260.99 and report["telemetry_gaps"] == 0
@@ -426,6 +436,7 @@ def test_reject_contradictory_completeness(complete, flag, settings):
 async def test_nested_quality_boundary(adapter, settings, monkeypatch):
     row = finding(
         metadata={
+            "_dependency_graph": {"observed": 999},
             "_telemetry_quality": {"suitable": True},
             "_workload_evidence": {"sufficient": True},
             "_seasonal_evidence": {"state": "observed_recurrence"},
@@ -439,6 +450,8 @@ async def test_nested_quality_boundary(adapter, settings, monkeypatch):
     metrics_stub(monkeypatch, {row.resource_id: {series.metric_name: series}})
     inventory, telemetry = await collect(adapter, aws.DEMO)
     inputs = aws.for_analysis(inventory, telemetry, aws.DEMO, settings, NOW)
+    assert "_dependency_graph" not in inputs.findings[0].metadata
+    assert not inputs.dependencies.build("test", NOW, 7).edges
     assert "_telemetry_quality" not in inputs.findings[0].metadata
     assert "_workload_evidence" not in inputs.findings[0].metadata
     assert "_seasonal_evidence" not in inputs.findings[0].metadata

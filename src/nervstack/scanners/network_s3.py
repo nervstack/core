@@ -8,7 +8,14 @@ from typing import Any
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
-from nervstack.aws_runtime import ScanWarning
+from nervstack.aws_runtime import (
+    MAX_REQUESTS,
+    AuthenticationError,
+    ProviderError,
+    ScanWarning,
+    provider_error,
+)
+from nervstack.providers.relationships import ASSOCIATION, TARGET, Record
 from nervstack.scanners.base import (
     BaseScanner,
     create_boto_client,
@@ -72,12 +79,15 @@ class NetworkS3Scanner(BaseScanner):
             client,
             "describe_nat_gateways",
             "NatGateways",
+            capture=self.capture,
             Filter=[{"Name": "state", "Values": ["available"]}],
         )
 
         s3_endpoint_vpcs = self._get_vpcs_with_s3_gateway_endpoint(client, region)
         for gw in gateways:
             gw_id: str = gw["NatGatewayId"]
+            if self.capture:
+                self.capture.observe("nat_gateway", region, gw_id, gw)
             vpc_id: str | None = gw.get("VpcId")
             tags = extract_tags(gw.get("Tags"))
             monthly_cost = self.pricing.estimate_monthly_cost(
@@ -135,7 +145,9 @@ class NetworkS3Scanner(BaseScanner):
 
     def _fetch_load_balancers(self, client: BaseClient, region: str) -> list[ResourceFinding]:
         findings: list[ResourceFinding] = []
-        load_balancers = paginate_sync(client, "describe_load_balancers", "LoadBalancers")
+        load_balancers = paginate_sync(
+            client, "describe_load_balancers", "LoadBalancers", capture=self.capture
+        )
 
         for lb in load_balancers:
             lb_arn: str = lb["LoadBalancerArn"]
@@ -145,7 +157,10 @@ class NetworkS3Scanner(BaseScanner):
             if state_code not in {"active", "unknown"}:
                 continue
 
-            total_targets = self._count_registered_targets(client, lb_arn)
+            record = self.capture.load_balancer(region, lb_arn, lb) if self.capture else None
+            total_targets = self._count_registered_targets(client, lb_arn, record)
+            if record:
+                self.capture.save(record)
             tags = self._fetch_lb_tags(client, lb_arn)
             monthly_cost = self.pricing.estimate_monthly_cost(
                 ResourceType.LOAD_BALANCER,
@@ -174,28 +189,85 @@ class NetworkS3Scanner(BaseScanner):
             )
         return findings
 
-    def _count_registered_targets(self, client: BaseClient, lb_arn: str) -> int | None:
+    def _count_registered_targets(
+        self, client: BaseClient, lb_arn: str, record: Record | None = None
+    ) -> int | None:
+        """Count every registration, retaining valid observations on partial failure."""
+        total = 0
+        complete = True
+        seen = set()
         try:
-            target_groups = paginate_sync(
+            for tg in paginate_sync(
                 client,
                 "describe_target_groups",
                 "TargetGroups",
                 require_complete=True,
                 LoadBalancerArn=lb_arn,
-            )
-            total = 0
-            for tg in target_groups:
-                tg_arn: str = tg["TargetGroupArn"]
-                if not isinstance(tg_arn, str) or not tg_arn:
-                    return None
-                health = client.describe_target_health(TargetGroupArn=tg_arn)
-                targets = health["TargetHealthDescriptions"]
-                if not isinstance(targets, list) or not all(t["Target"]["Id"] for t in targets):
-                    return None
-                total += len(targets)
-            return total
-        except _LOOKUP_ERRORS:
+            ):
+                if record:
+                    record.observed_at = self.capture.timestamp()
+                arn = tg.get("TargetGroupArn")
+                if not isinstance(arn, str) or not arn or len(arn) > 256 or arn in seen:
+                    if record:
+                        record.gap(ASSOCIATION, "malformed", True)
+                    complete = False
+                    continue
+                if len(seen) >= MAX_REQUESTS:
+                    raise ProviderError(
+                        "AWS request limit reached. Select fewer regions and retry."
+                    )
+                seen.add(arn)
+                group = self.capture.group(record, tg) if record else None
+                if record and not group:
+                    complete = False
+                    continue
+                try:
+                    targets = client.describe_target_health(TargetGroupArn=arn).get(
+                        "TargetHealthDescriptions"
+                    )
+                    if group:
+                        group.observed_at = self.capture.timestamp()
+                    if not isinstance(targets, list):
+                        complete = False
+                        if group:
+                            group.gap(TARGET, "missing_field" if targets is None else "malformed")
+                        continue
+                    total += len(targets)
+                    for row in targets:
+                        target = row.get("Target") if isinstance(row, dict) else None
+                        if (
+                            not isinstance(target, dict)
+                            or not isinstance(target.get("Id"), str)
+                            or not target["Id"].strip()
+                        ):
+                            complete = False
+                            if group:
+                                group.gap(TARGET, "malformed", True)
+                        elif group and not group.overflow:
+                            group.registration(target, tg.get("TargetType"))
+                except _LOOKUP_ERRORS as exc:
+                    complete = False
+                    self._target_failure(group, TARGET, exc)
+                finally:
+                    if group:
+                        self.capture.save(group)
+        except _LOOKUP_ERRORS as exc:
+            self._target_failure(record, ASSOCIATION, exc)
             return None
+        return total if complete else None
+
+    def _target_failure(self, record, name, exc):
+        error = provider_error(exc)
+        if isinstance(error, AuthenticationError):
+            raise error from None
+        if record:
+            reason = (
+                "permission_denied"
+                if error.status == 403
+                else ("pagination" if name == ASSOCIATION else "lookup_failed")
+            )
+            record.observed_at = self.capture.timestamp()
+            record.gap(name, reason)
 
     def _fetch_lb_tags(self, client: BaseClient, lb_arn: str) -> dict[str, str] | None:
         try:
@@ -203,7 +275,8 @@ class NetworkS3Scanner(BaseScanner):
             for entry in resp["TagDescriptions"]:
                 if entry["ResourceArn"] == lb_arn:
                     return extract_tags(entry["Tags"])
-        except _LOOKUP_ERRORS:
+        except _LOOKUP_ERRORS as exc:
+            self._target_failure(None, None, exc)
             return None
         return None
 

@@ -62,8 +62,62 @@ rules and Terraform proposals remain AWS-specific. Workers shut down before
 the advisory reads and before leaving the authorized context.
 
 DuckDB, Parquet, proposals and dashboard joins still use native IDs within
-a scan. Structured identities are transient. Ambiguous batches fail closed
+a scan. The dependency snapshot retains scoped identities. Ambiguous batches fail closed
 without rewriting history or upgrading historical evidence.
+
+## Dependency graph
+
+The AWS workers pass selected response fields to a shared, bounded
+`providers/relationships.py` collector. The analysis handoff keeps those
+observations and checked inventory separate from financial metadata.
+Publication builds the graph for the full scan. It makes no provider calls.
+`dependencies.py` defines version 1 nodes, directed edges, limitations and
+indexed queries. Node IDs are SHA-256 digests of canonical `ResourceIdentity`
+JSON, including provider, observing authority, namespace, synthetic flag,
+kind, location and native ID. The observing account does not establish
+ownership of shared networks.
+
+A discovered node represents an inventory finding, a directly described
+root volume or a target group. An exact reference to an uncollected peer
+creates a referenced node. Only direct observation in the same scan can
+resolve that exact identity. An unresolved candidate stays in limitations,
+with no invented identity or traversable edge. Observed edges retain the
+reporting node, operation and normalized field, UTC observation time and
+applicable device, target type or port. Repeated identical observations
+collapse. Independent observations can corroborate one edge. Times record
+local UTC response processing. AWS event times remain unknown. Aggregated
+limitations use the latest contributing observation. Derived conflicts and
+scan-wide gaps use the scan completion time marked `collection_close`.
+
+If two complete DB instances in the same region disagree about replication,
+a valid explicit outbound instance list that omits the reported replica
+makes that relationship unresolved. Missing, malformed or incomplete lists
+cannot contradict a reported source. Cluster and cross-region references
+do not imply comparable list coverage.
+
+| Relation | Direction and interpretation |
+| --- | --- |
+| `attached_volume` | EC2 → EBS, including root mappings. Transitional states and contradictions stay unresolved. |
+| `in_vpc` | EC2, NAT, ELB, target group or RDS network context → VPC. Subnet → VPC requires both IDs in one observation. |
+| `in_subnet` | EC2, NAT or ELB → explicitly listed subnet. |
+| `subnet_group_context` | RDS → DB subnet group member. Actual placement is unknown. |
+| `replicates_from` | Replica → source, distinguishing [DB instances and clusters](https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBInstance.html). Plain IDs stay regional. Cross-region links require an exact commercial RDS ARN in the observed account. |
+| `member_of_cluster` | DB instance → named cluster. |
+| `associated_target_group` | Load balancer → group from the existing filtered describe call. Listener routing is unknown. |
+| `registered_target` | Group → EC2 instance or exact ALB ARN. Distinct ports survive on the edge. [IP and Lambda registrations](https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_TargetDescription.html) remain unresolved without retaining their identifiers. |
+
+Graph state is **available** for supported observations without known gaps,
+**partial** for incomplete inventory, missing fields, unsupported classes,
+lookup failures or unresolved evidence, and **unavailable** on a graph limit.
+Missing or invalid historical snapshots are **unverified**. Inventory
+completeness, relationship collection, resolution and telemetry quality are
+separate. All states leave other dependencies unknown.
+
+DuckDB stores one canonical JSON snapshot per scan in `scan_dependencies`,
+replaced or removed atomically with the scan. Readers check the optional
+table, version, mode, managed owner, identities, window, evidence and exact
+finding membership. Legacy read-only access creates no tables. Reports derive
+counts on read. The graph adds no Parquet rows, verdicts, costs or authority.
 
 ## Read-only AWS execution
 

@@ -6,13 +6,15 @@ import re
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
 from nervstack import aws_runtime as runtime
 from nervstack.config import Settings
+from nervstack.dependencies import RESERVED_KEYS
+from nervstack.providers import relationships
 from nervstack.providers.base import Capability, CollectionError, collect
 from nervstack.providers.contracts import (
     VERSION,
@@ -117,6 +119,8 @@ def _resource(finding: ResourceFinding, scope: Scope, regions: list[str]) -> Res
             or parts[:2] != ["arn", scope.namespace]
             or parts[3:5] != [region, scope.authority]
             or not parts[5]
+            or finding.resource_type == ResourceType.RDS_INSTANCE
+            and (parts[2] != "rds" or parts[5] != "db:" + finding.resource_id)
         ):
             raise CollectionError("Inconsistent AWS resource ARN.")
     return Resource(
@@ -150,6 +154,8 @@ def _finding(item: Resource, regions: list[str]) -> ResourceFinding:
     ):
         raise CollectionError("Incompatible AWS inventory.")
     metadata = item.attributes.copy()
+    for key in RESERVED_KEYS:
+        metadata.pop(key, None)
     metadata.pop(QUALITY_KEY, None)
     metadata.pop(WORKLOAD_KEY, None)
     metadata.pop(SEASONAL_KEY, None)
@@ -199,6 +205,7 @@ class AWSAdapter:
     settings: Settings
     started_at: datetime
     runner: AsyncScanRunner
+    capture: relationships.Capture = field(init=False)
     capabilities = frozenset({Capability.INVENTORY, Capability.TELEMETRY})
 
     async def discover(self) -> Inventory:
@@ -208,8 +215,11 @@ class AWSAdapter:
             enable_live_api=not self.settings.demo_mode,
             use_disk_cache=not self.settings.demo_mode,
         )
+        self.capture = relationships.Capture(self.scope)
         scanners = [
-            scanner(runner=self.runner, settings=self.settings, pricing=pricing)
+            scanner(
+                runner=self.runner, settings=self.settings, pricing=pricing, capture=self.capture
+            )
             for scanner in (EC2EBSScanner, RDSScanner, NetworkS3Scanner)
         ]
         groups = await gather_scoped(*(scanner.scan_all_regions() for scanner in scanners))
@@ -333,6 +343,7 @@ class AnalysisInputs:
     inventory_complete: bool
     warnings: list[dict[str, str]]
     gaps: int
+    dependencies: relationships.Inputs
 
 
 def for_analysis(
@@ -341,6 +352,7 @@ def for_analysis(
     scope: Scope,
     settings: Settings,
     started_at: datetime,
+    capture: relationships.Capture | None = None,
 ) -> AnalysisInputs:
     """Validate the full scoped identity before grouping by native ID and metric."""
     _require_access(scope, settings)
@@ -405,6 +417,7 @@ def for_analysis(
         inventory.status != Status.PARTIAL,
         [issue.model_dump() for issue in inventory.issues],
         gaps,
+        relationships.Inputs(inventory, capture or relationships.Capture(scope), started_at),
     )
 
 
@@ -415,7 +428,7 @@ async def collect_for_analysis(
     try:
         provider = AWSAdapter(scope, settings, started_at, runner)
         inventory, telemetry = await collect(provider, scope)
-        return for_analysis(inventory, telemetry, scope, settings, started_at)
+        return for_analysis(inventory, telemetry, scope, settings, started_at, provider.capture)
     except (CollectionError, ValidationError):
         raise runtime.ProviderError("Invalid AWS collection. Review the scope and retry.") from None
     finally:

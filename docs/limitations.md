@@ -5,6 +5,14 @@ infrastructure changes. IDs refer to the [roadmap](roadmap.md).
 
 ## Evidence and recovery
 
+- **Dependency coverage.** The [graph](architecture.md#dependency-graph)
+  covers selected inventory only. Missing relationships never prove isolation.
+  A reference does not verify continued existence. Network membership and
+  target health cannot establish communication, traffic, routing or ownership.
+  Unresolved IP, Lambda, foreign-account and malformed targets stay outside
+  traversal. [Copied snapshots can contain arbitrary volume IDs](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Snapshot.html).
+  Snapshot source context stays unresolved and every snapshot stays protected.
+  Graph evidence never authorizes a change. Local history is unauthenticated.
 - **Telemetry.** Any missing hour, failed collection or stale window defers
   classification if it affects any required metric. Complete hourly data
   cannot establish a stop window, deletion eligibility or spare capacity.
@@ -103,8 +111,8 @@ Unconstrained installs can resolve differently. Linux release constraints pin
 versions by interpreter, without artifact hashes or a pinned container base
 digest. Other platforms and Docker runtime behavior require separate checks.
 AWS is the only production provider. Internal collection contracts do not
-enable Kubernetes or multi-cloud scans. Structured identity is not stored
-in historical reports. The database keys resources by scan and native ID.
+enable Kubernetes or multi-cloud scans. Scoped identities persist in the
+dependency snapshot. Financial findings remain keyed by scan and native ID.
 Duplicate IDs fail closed.
 Scan regions separately when names collide. Telemetry and database indexes
 still consume memory proportional to the window and number of resources.

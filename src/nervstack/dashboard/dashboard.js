@@ -714,6 +714,40 @@ function seasonalDetails(content, evidence) {
   content.append(element("p", "Past matches cannot establish future demand or safe shutdown times."));
 }
 
+function dependencyDetails(content, evidence) {
+  content.append(element("h3", "Dependencies"));
+  if (!evidence || evidence.state === "unverified") {
+    content.append(element("p", "Dependency history unverified. Other dependencies may exist."));
+    return;
+  }
+  if (evidence.state === "unavailable") {
+    content.append(element("p", "Relationship evidence unavailable. Dependency context unknown."));
+  } else {
+    const observed = evidence.incoming + evidence.outgoing;
+    content.append(element("p", observed
+      ? evidence.incoming + " incoming · " + evidence.outgoing + " outgoing · Other dependencies may exist."
+      : "No relationships observed in this collection. Other dependencies may exist."));
+    for (const link of evidence.direct) {
+      content.append(element("p", link.direction + " · " + link.relation.replaceAll("_", " ") +
+        " · " + link.kind.replaceAll("_", " ") + " " + link.node_id.slice(0, 10) +
+        (link.resolution === "referenced" ? " · referenced, undiscovered" : " · discovered")));
+    }
+    for (const target of evidence.registrations) {
+      content.append(element("p", "Registered target via group " + target.group.slice(0, 10) +
+        " · " + target.kind.replaceAll("_", " ") + " " + target.node_id.slice(0, 10) +
+        " · " + target.resolution + " · " + target.registrations + " registration(s)"));
+    }
+    if (evidence.truncated) content.append(element("p", "Showing selected relationships only."));
+    if (evidence.unresolved) {
+      content.append(element("p", evidence.unresolved + " unresolved relationship observation(s)."));
+    }
+  }
+  if (evidence.limitations.length) {
+    content.append(element("p", "Collection limitations · " +
+      evidence.limitations.map(reason => reason.replaceAll("_", " ")).join(", ")));
+  }
+}
+
 function workloadDetails(row) {
   const evidence = row.workload_evidence;
   const content = element("div");
@@ -725,6 +759,7 @@ function workloadDetails(row) {
     content.append(element("p", "Joint quiet hours · " + evidence.joint_quiet_hours));
   }
   seasonalDetails(content, row.seasonal_evidence);
+  dependencyDetails(content, row.dependencies);
   return content;
 }
 
@@ -872,6 +907,7 @@ function historicalDetails(id) {
         item.append(element("h3", nameOf(row)), row.name && row.name !== row.resource_id ? element("code", row.resource_id) : "",
           element("p", [typeOf(row)[0], row.region, pattern(row), usd(row.monthly_cost_usd) + "/mo"].join(" · ")),
           badge(row), element("p", telemetrySummary(row)), element("p", row.rationale));
+        dependencyDetails(item, row.dependencies);
         content.append(item);
       }
       announce("");

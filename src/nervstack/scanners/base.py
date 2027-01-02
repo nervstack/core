@@ -21,6 +21,7 @@ from nervstack import aws_runtime
 from nervstack.aws_runtime import AWSReadOnlyViolation
 from nervstack.config import Settings, get_settings
 from nervstack.paths import PathError, atomic_file, directory, read_text, regular_file, writable
+from nervstack.providers.relationships import Capture
 from nervstack.schemas import ResourceFinding, ResourceType
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ def paginate_sync(
     result_key: str,
     *,
     require_complete: bool = False,
+    capture: Capture | None = None,
     **kwargs: Any,
 ) -> Iterator[dict[str, Any]]:
     """Yield every item across all pages of a boto3 list/describe API call."""
@@ -118,20 +120,42 @@ def paginate_sync(
         ):
             raise aws_runtime.ProviderError("Inventory page limit reached. Select fewer regions.")
         items = page.get(result_key)
-        if require_complete:
+        invalid_page = False
+        if require_complete or capture:
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-                raise ValueError("Missing or malformed inventory list.")
-            for key in ("NextMarker", "NextToken", "ContinuationToken"):
-                if key in page and (not isinstance(page[key], str) or not page[key].strip()):
+                if capture:
+                    capture.gap("missing_field" if items is None else "malformed")
+                if operation_name == "describe_target_groups" and isinstance(items, list):
+                    invalid_page = True
+                    items = (item for item in items if isinstance(item, dict))
+                elif require_complete:
+                    raise ValueError("Missing or malformed inventory list.")
+            tokens = ("NextMarker", "NextToken", "ContinuationToken")
+            if operation_name == "describe_db_instances":
+                tokens += ("Marker",)
+            if (
+                any(
+                    key in page and (not isinstance(page[key], str) or not page[key].strip())
+                    for key in tokens
+                )
+                or "IsTruncated" in page
+                and type(page["IsTruncated"]) is not bool
+            ):
+                if capture:
+                    capture.gap("pagination")
+                if operation_name == "describe_target_groups":
+                    invalid_page = True
+                elif require_complete:
                     raise ValueError("Malformed inventory pagination token.")
-            if "IsTruncated" in page and type(page["IsTruncated"]) is not bool:
-                raise ValueError("Malformed inventory truncation flag.")
-            incomplete = any(
-                page.get(k) for k in ("NextMarker", "NextToken", "ContinuationToken", "IsTruncated")
-            )
+            incomplete = any(page.get(k) for k in (*tokens, "IsTruncated"))
         yield from items or []
+        # Preserve attributable groups on the last malformed page, never a full count.
+        if invalid_page:
+            raise ValueError("Incomplete target group pagination.")
         if number >= aws_runtime.MAX_PAGES:
             break
+    if capture and incomplete:
+        capture.gap("pagination")
     if require_complete and incomplete:
         raise ValueError("Inventory pagination ended prematurely.")
 
@@ -366,8 +390,10 @@ class BaseScanner(ABC):
         runner: AsyncScanRunner | None = None,
         settings: Settings | None = None,
         pricing: PricingCatalog | None = None,
+        capture: Capture | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        self.capture = capture
         self.runner = runner or AsyncScanRunner(max_concurrency=self.settings.max_concurrency)
         self.pricing = pricing or PricingCatalog(
             cache_path=self.settings.data_dir / "pricing_cache.json",

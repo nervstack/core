@@ -9,7 +9,7 @@ from typing import Any
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
 
-from nervstack.aws_runtime import ProviderError, ScanWarning
+from nervstack.aws_runtime import AuthenticationError, ProviderError, ScanWarning, provider_error
 from nervstack.paths import PathError
 from nervstack.scanners.base import (
     BaseScanner,
@@ -109,7 +109,14 @@ class EC2EBSScanner(BaseScanner):
             KeyError,
             TypeError,
             ValueError,
-        ):
+        ) as exc:
+            error = provider_error(exc)
+            if isinstance(error, AuthenticationError):
+                raise error from None
+            if self.capture:
+                self.capture.gap(
+                    "permission_denied" if error.status == 403 else "incomplete_inventory"
+                )
             self.runner.warnings.append(
                 ScanWarning(
                     scope=f"ec2:{region}:{operation}",
@@ -131,6 +138,7 @@ class EC2EBSScanner(BaseScanner):
             client,
             "describe_instances",
             "Reservations",
+            capture=self.capture,
             require_complete=True,
             Filters=[{"Name": "instance-state-name", "Values": ["running"]}],
         )
@@ -149,6 +157,8 @@ class EC2EBSScanner(BaseScanner):
                     instance_type_or_tier=instance_type,
                 )
                 launch_time = inst.get("LaunchTime")
+                if self.capture:
+                    self.capture.observe("ec2_instance", region, instance_id, inst)
                 yield ResourceFinding(
                     resource_id=instance_id,
                     resource_type=ResourceType.EC2_INSTANCE,
@@ -173,12 +183,15 @@ class EC2EBSScanner(BaseScanner):
             client,
             "describe_volumes",
             "Volumes",
+            capture=self.capture,
             Filters=[{"Name": "status", "Values": ["available"]}],
         )
 
         for vol in volumes:
             vol_id: str = vol["VolumeId"]
             vol_type: str = vol.get("VolumeType", "gp3")
+            if self.capture:
+                self.capture.observe("ebs_volume", region, vol_id, vol)
             size_gb: int = int(vol.get("Size", 0))
             tags = extract_tags(vol.get("Tags"))
             monthly_cost = self.pricing.estimate_monthly_cost(
@@ -222,6 +235,7 @@ class EC2EBSScanner(BaseScanner):
             client,
             "describe_volumes",
             "Volumes",
+            capture=self.capture,
             require_complete=True,
             Filters=[
                 {"Name": "status", "Values": ["in-use"]},
@@ -238,6 +252,8 @@ class EC2EBSScanner(BaseScanner):
                 else {}
             )
             vol_id = vol["VolumeId"]
+            if self.capture:
+                self.capture.observe("ebs_volume", region, vol_id, vol)
             if attachment.get("VolumeId", vol_id) != vol_id or not isinstance(
                 attachment.get("InstanceId"), str
             ):
@@ -287,6 +303,7 @@ class EC2EBSScanner(BaseScanner):
             client,
             "describe_snapshots",
             "Snapshots",
+            capture=self.capture,
             OwnerIds=["self"],
         )
 
@@ -311,6 +328,8 @@ class EC2EBSScanner(BaseScanner):
             if type(size_gb) is not int or size_gb < 0:
                 size_gb = None
             tags = extract_tags(snap.get("Tags"))
+            if self.capture:
+                self.capture.observe("ebs_snapshot", region, snap_id, snap)
             monthly_cost = self.pricing.estimate_monthly_cost(
                 ResourceType.EBS_SNAPSHOT,
                 region=region,

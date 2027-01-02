@@ -51,6 +51,10 @@ if (
     or scan["total_potential_savings_usd"] != 0
     or scan["total_monthly_spend_usd"] != 1260.99
     or scan["patches"]
+    or scan["dependencies"]["state"] != "partial"
+    or scan["dependencies"]["observed"] < 1
+    or not all("node_id" in row["dependencies"] for row in scan["offenders"])
+    or request("/api/scans/" + scan["scan_id"])["dependencies"] != scan["dependencies"]
     or scan["telemetry_gaps"] != 0
     or sum(r["seasonal_evidence"]["state"] == "possible_recurrence" for r in scan["offenders"]) != 1
     or sum(row["workload_evidence"]["sufficient_count"] for row in scan["offenders"]) != 17

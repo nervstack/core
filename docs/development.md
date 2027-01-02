@@ -59,7 +59,7 @@ and review these settings.
   Close writers and use `nervstack report --data-dir PATH --json` on a
   private CLI directory containing `nervstack.duckdb`. This reads older
   verdicts without evidence status as unverified and suppresses actions,
-  savings and proposals. New writes add the optional `scan_context` table.
+  savings and proposals. New writes add optional `scan_context` and `scan_dependencies` tables.
   Historical windows and completeness remain unknown when absent.
   Ranked CLI JSON and API findings include `telemetry_quality` with the
   [state and counts](architecture.md#telemetry-quality) recorded at scan time.
@@ -97,6 +97,30 @@ and review these settings.
   `--database` and `--bucket` for existing names. Terraform previews use
   only the [supported gp3 review](architecture.md#from-observations-to-recommendations).
   Never reuse historical proposals as current recommendations.
+
+## Inspect dependency history
+
+Use `nervstack report --graph` with the existing report selectors to read local
+JSON. Ordinary CLI and API detail responses provide counts and up to 12 direct
+relationships, 12 target registrations and 12 unresolved details per finding.
+They identify peers by opaque ID. An absent count means unknown.
+
+`FinOpsLakehouse.get_dependency_graph(scan_id)` returns a validated local
+`Graph` or `None` for unverified history. Check `graph.summary()` before
+querying `node`, `incoming`, `outgoing` or `neighbors` by graph ID. For example,
+`graph.traverse(key, direction="downstream", relations={"attached_volume"})`
+follows only outgoing attachments. Upstream follows incoming edges.
+Traversal uses a visited set, defaults to depth 1 and allows at most depth 5,
+500 nodes including the start and 1,000 edges. Check `truncated` for result caps.
+Reachability cannot establish impact.
+
+Limits are 20,000 nodes, 50,000 directed edges, 60,000 observations including
+limitations, 512 input observations per reporting resource, 256 characters
+per native ID and 16 MiB per stored snapshot. Exceeding a graph budget leaves
+relationship evidence unavailable. AWS execution limits remain fatal.
+Run `python -m pytest -q tests/test_dependencies.py` for offline fixtures and
+`python tools/benchmark_graph.py` for the fixed 1,000-resource Linux benchmark.
+Its build timing includes validation and indexing after fixture preparation.
 
 ## Adding an AWS read
 
